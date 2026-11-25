@@ -97,6 +97,34 @@ Build and run with `VITE_RECORDING_ENCODER=browser-drain` to measure a bounded
 pause before native Chromium video recorders stop. The original packet and
 checksum limits apply. In CI, select `browser-drain` in `recording_encoder`.
 
+Build and run with `VITE_RECORDING_ENCODER=program-hardware-h264` to try
+H.264/AAC MP4 for the 1080p program at its normal bitrates. The client requests
+`avc3` from Chromium's MediaRecorder so H.264 parameter sets can change during
+a take. It probes the matching H.264 profile in WebCodecs with `avc1` and
+`prefer-hardware`. MediaRecorder chooses its own encoder.
+If either check or the H.264 recorder constructor fails, the client tries its
+usual program recorder. When the soak's capability probe succeeds, the soak
+requires the matching program MIME type, at least two nonempty data events
+before Stop, and H.264/AAC streams in the saved file.
+
+To measure outbound camera encoding alongside the saved recording, run the same
+35-second build with `SOAK_MESH_PROBE=observe`, then with `single` or
+`prefer-h264`. The latter modes, respectively, request one camera encoding per
+peer or prefer H.264 on camera transceivers that request multiple layers.
+`result.json` includes the negotiated codec, active layers, dimensions, frame
+counts, and encoding time for each outbound video stream. These short
+experiments use the same recording checks and cannot qualify a release.
+
+For frame-level diagnosis, `SOAK_TRACE=1` with a short `SOAK_SECONDS` records
+each seat's Chromium trace (camera buffers in the browser process, recorder
+intake, every encode with its media timestamp, and recorder start/stop marks)
+to `trace-<seat>.json`. `node e2e/recording-trace-analysis.mjs ARTIFACT_DIR`
+then separates frames lost at the source, rejected by the recorder's encoder
+queue, and encoded but missing from the file. Every soak also samples
+`MediaStreamTrack.stats` for each recorded input (frames produced, delivered
+and discarded). `SOAK_PROGRAM_MIME` overrides only the program recorder's type
+for a short comparison and cannot qualify a release.
+
 The existing CI workflow also has an optional `recording_soak` manual input.
 It runs a 35-second preflight followed by two consecutive 1,200-second takes
 on the same Linux runner. All use real browser capture, native OPFS folder

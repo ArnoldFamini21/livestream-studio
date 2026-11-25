@@ -16,19 +16,33 @@ import { startHarness, createStudio, joinStudio, admitGuest, stageGuest, eventua
 import { probeRecording } from "./recording-metrics.mjs";
 import { verifyRecordingChunks } from "./recording-checksums.mjs";
 import { observeCaptureResources } from "./recording-resources.mjs";
+import { startSeatTrace, stopSeatTrace } from "./recording-trace.mjs";
 
 const requestedSeconds = Number(process.env.SOAK_SECONDS || 1200);
 assert.ok(Number.isFinite(requestedSeconds) && requestedSeconds >= 15, "SOAK_SECONDS must be at least 15 seconds");
 const artifactDir = path.resolve(process.env.SOAK_ARTIFACT_DIR || path.join(repoRoot, "output/recording-soak", new Date().toISOString().replaceAll(":", "-")));
 const browserLocal = process.env.SOAK_BROWSER_LOCAL === "1";
 assert.ok(!browserLocal || requestedSeconds < 1200, "Browser-local diagnostics require a short SOAK_SECONDS and cannot qualify a release");
+// Chromium frame tracing is a diagnostic: it adds trace buffering to every seat.
+const traceSeats = process.env.SOAK_TRACE === "1";
+assert.ok(!traceSeats || requestedSeconds < 1200, "SOAK_TRACE requires a short SOAK_SECONDS and cannot qualify a release");
 const qualification = requestedSeconds >= 1200;
+const meshProbe = process.env.SOAK_MESH_PROBE || null;
+assert.ok(!meshProbe || (!qualification && ["observe", "single", "prefer-h264"].includes(meshProbe)), "SOAK_MESH_PROBE requires a short run and a supported probe");
 const useVp8Fallback = process.env.SOAK_COMPARE_VP8 === "1";
 const useH264Fallback = process.env.SOAK_COMPARE_H264 === "1";
 assert.ok(!useVp8Fallback || !useH264Fallback, "Select only one encoder comparison");
 assert.ok(!qualification || (!useVp8Fallback && !useH264Fallback), "Qualification must use the product's own encoder selection");
 const h264MimeType = useH264Fallback ? "video/mp4;codecs=avc1,mp4a.40.2" : null;
+// Diagnostic only: record the 1080p program canvas with another MediaRecorder type
+// (for example a hardware H.264 type) while every other recorder is unchanged.
+const programMimeType = process.env.SOAK_PROGRAM_MIME || null;
+assert.ok(!programMimeType || (!qualification && !useVp8Fallback && !useH264Fallback), "SOAK_PROGRAM_MIME is a short diagnostic and cannot qualify a release");
 const expectNativeDrain = process.env.VITE_RECORDING_ENCODER === "browser-drain";
+// Opt-in build: the program uses a hardware H.264 MediaRecorder where the browser has one.
+const expectProgramHardware = process.env.VITE_RECORDING_ENCODER === "program-hardware-h264";
+const PROGRAM_HARDWARE_MIME = "video/mp4;codecs=avc3.640028,mp4a.40.2";
+assert.ok(!expectProgramHardware || (!programMimeType && !useVp8Fallback && !useH264Fallback), "The hardware program build requires the product's own MIME selection");
 const expectWebCodecsH264 = process.env.VITE_RECORDING_ENCODER === "webcodecs-h264";
 const expectOwnedCameraFrames = process.env.VITE_RECORDING_ENCODER === "webcodecs-owned";
 const expectWebCodecs = expectWebCodecsH264 || expectOwnedCameraFrames || process.env.SOAK_EXPECT_WEBCODECS === "1" || process.env.VITE_RECORDING_ENCODER === "webcodecs";
@@ -39,15 +53,29 @@ const encoderProfile = expectWebCodecsH264 ? "studio-webcodecs-h264"
   : expectOwnedCameraFrames ? "studio-webcodecs-owned"
   : expectWebCodecs ? "studio-webcodecs"
   : expectNativeDrain ? "browser-drain"
+  : expectProgramHardware ? "program-hardware-h264"
   : useVp8Fallback ? "vp8-fallback"
-  : h264MimeType ? "h264-aac-fallback" : "studio-default";
+  : h264MimeType ? "h264-aac-fallback"
+  : programMimeType ? `program-${programMimeType}` : "studio-default";
 const result = { qualification, captureDestination: browserLocal ? "browser-local" : "host-folder", requestedSeconds, cameraPreset: "720p", encoderProfile, startedAt: new Date().toISOString(), passed: false, reconnect: null, tracks: [], errors: [] };
 await mkdir(path.join(artifactDir, "received"), { recursive: true });
 const seatNames = ["Soak Host", "Soak Guest A", "Soak Guest B"];
 const pages = [];
 let harness;
 let progressTimer;
+let seatTraces = null;
 const resultPath = path.join(artifactDir, "result.json");
+
+async function finishSeatTraces() {
+  if (!seatTraces) return;
+  const active = seatTraces;
+  seatTraces = null;
+  result.traces = await Promise.all(active.map(async ({ cdp, participant }) => {
+    const file = path.join(artifactDir, `trace-${participant.replaceAll(" ", "-")}.json`);
+    try { return { participant, file, ...(await stopSeatTrace(cdp, file)) }; }
+    catch (error) { return { participant, error: String(error) }; }
+  }));
+}
 
 async function saveResult() {
   const next = resultPath + ".tmp";
@@ -56,13 +84,15 @@ async function saveResult() {
 }
 
 // Passive observers: preserve original recorder calls, timing and handlers.
-function installObserver({ folder, useVp8Fallback, h264MimeType }) {
+function installObserver({ folder, useVp8Fallback, h264MimeType, programMimeType, meshProbe }) {
   // Exercise the real user-selectable preset, matching the short CI suite.
   // The program remains the production 1920x1080 compositor output.
   try { sessionStorage.setItem("preferredVideoQuality", "720p"); } catch { /* storage unavailable */ }
   const state = window.__soak = { recorders: [], channels: [], sockets: [], peers: new Map(), errors: [], transferSignals: [] };
   function attachRecorder(recorder, stream, pipeline) {
     const tracks = stream.getTracks();
+    // Read-only references for the passive MediaStreamTrack.stats sampler.
+    (state.recorderTracks ||= []).push(...tracks.map(track => ({ recorderId: state.recorders.length, track })));
     const row = {
       id: state.recorders.length,
       mimeType: recorder.mimeType,
@@ -89,6 +119,9 @@ function installObserver({ folder, useVp8Fallback, h264MimeType }) {
       chunkChecksums: [],
     };
     state.recorders.push(row);
+    // Marks place recorder calls on the Chromium trace clock (SOAK_TRACE).
+    const video = row.settings.find(track => track.kind === "video");
+    const markSuffix = `${row.id}:${video ? `${video.width}x${video.height}` : "audio"}`;
     recorder.addEventListener("error", event => state.errors.push(`Recorder ${row.id}: ${event.error?.message || event.message || "error"}`));
     let hashing = Promise.resolve();
     let pendingHashBytes = 0;
@@ -116,12 +149,14 @@ function installObserver({ folder, useVp8Fallback, h264MimeType }) {
     });
     recorder.addEventListener("stop", () => {
       row.stopped = performance.now();
+      performance.mark(`soak:stopped:${markSuffix}`);
       void hashing.then(() => { row.flushed = true; });
     });
 
     const start = recorder.start;
     recorder.start = function (...args) {
       row.startRequested = performance.now();
+      performance.mark(`soak:start:${markSuffix}`);
       const program = row.settings.some(track => track.kind === "video" && track.width === 1920 && track.height === 1080);
       if (program) {
         const lastPaint = window.__captureResources?.programCanvases[0]?.lastFrameAtMs;
@@ -132,11 +167,13 @@ function installObserver({ folder, useVp8Fallback, h264MimeType }) {
     const pause = recorder.pause;
     recorder.pause = function (...args) {
       row.pauseRequested = performance.now();
+      performance.mark(`soak:pause:${markSuffix}`);
       return pause.apply(this, args);
     };
     const stop = recorder.stop;
     recorder.stop = function (...args) {
       row.stopRequested = performance.now();
+      performance.mark(`soak:stop:${markSuffix}`);
       return stop.apply(this, args);
     };
   }
@@ -149,6 +186,10 @@ function installObserver({ folder, useVp8Fallback, h264MimeType }) {
       return super.isTypeSupported(mimeType);
     }
     constructor(stream, ...args) {
+      const video = stream?.getVideoTracks?.()[0]?.getSettings?.();
+      if (programMimeType && video?.width === 1920 && video?.height === 1080 && args[0]?.mimeType) {
+        args[0] = { ...args[0], mimeType: programMimeType };
+      }
       super(stream, ...args);
       attachRecorder(this, stream, "media-recorder");
     }
@@ -212,28 +253,62 @@ function installObserver({ folder, useVp8Fallback, h264MimeType }) {
       return super.close();
     }
   };
+  if (meshProbe === "single" || meshProbe === "prefer-h264") {
+    window.RTCPeerConnection.prototype.addTransceiver = function (track, init) {
+      const camera = (track === "video" || track?.kind === "video") && init?.sendEncodings?.length > 1;
+      if (camera && meshProbe === "single") {
+        const { maxBitrate, maxFramerate } = init.sendEncodings[0];
+        init = { ...init, sendEncodings: [{ maxBitrate, maxFramerate }] };
+      }
+      const transceiver = nativePeer.prototype.addTransceiver.call(this, track, init);
+      if (camera && meshProbe === "prefer-h264") {
+        const codecs = RTCRtpReceiver.getCapabilities("video")?.codecs || [];
+        const h264 = codec => codec.mimeType.toLowerCase() === "video/h264";
+        if (codecs.some(h264)) transceiver.setCodecPreferences([...codecs.filter(h264), ...codecs.filter(codec => !h264(codec))]);
+      }
+      return transceiver;
+    };
+  }
   if (folder) window.showDirectoryPicker = async () => (await navigator.storage.getDirectory()).getDirectoryHandle("soak-recording-folder", { create: true });
 }
 
 async function instrument(context, name, folder = false) {
   context.on("page", page => page.on("console", message => {
-    if (["warning", "error"].includes(message.type()) && /recording|transfer|storage|folder/i.test(message.text())) {
+    if (["warning", "error"].includes(message.type()) && /recording|recorder|transfer|storage|folder/i.test(message.text())) {
       (result.consoleWarnings ||= []).push({ participant: name, type: message.type(), message: message.text() });
     }
   }));
-  await context.addInitScript(installObserver, { folder, useVp8Fallback, h264MimeType });
+  await context.addInitScript(installObserver, { folder, useVp8Fallback, h264MimeType, programMimeType, meshProbe });
   await context.addInitScript(observeCaptureResources);
 }
 
-async function folderFiles(page) {
-  return page.evaluate(async () => {
+async function folderFiles(page, includeParts = false) {
+  return page.evaluate(async includeParts => {
     const root = await (await navigator.storage.getDirectory()).getDirectoryHandle("soak-recording-folder");
     const files = [];
     async function scan(directory, prefix = "") {
       for await (const [name, handle] of directory.entries()) {
         const relative = prefix ? `${prefix}/${name}` : name;
-        if (handle.kind === "directory") { if (!name.endsWith(".parts")) await scan(handle, relative); }
-        else if (!name.endsWith(".crswap")) {
+        if (handle.kind === "directory") {
+          if (!name.endsWith(".parts")) {
+            await scan(handle, relative);
+          } else if (includeParts) {
+            const summary = { path: relative, committedParts: 0, bytes: 0 };
+            try {
+              for await (const [partName, part] of handle.entries()) {
+                if (part.kind !== "file" || !/^\d{6}\.part$/.test(partName)) continue;
+                const file = await part.getFile();
+                if (file.size) {
+                  summary.committedParts++;
+                  summary.bytes += file.size;
+                }
+              }
+            } catch (error) {
+              summary.scanError = String(error);
+            }
+            files.push(summary);
+          }
+        } else if (!name.endsWith(".crswap")) {
           const file = await handle.getFile();
           files.push({ path: relative, bytes: file.size, ...(name === "take-manifest.json" ? { manifest: JSON.parse(await file.text()) } : {}) });
         }
@@ -241,7 +316,7 @@ async function folderFiles(page) {
     }
     await scan(root);
     return files;
-  });
+  }, includeParts);
 }
 
 async function exportFile(page, relative, openObjectUrl, argument) {
@@ -347,6 +422,7 @@ try {
     await destination.getByRole("status").filter({ hasText: "soak-recording-folder" }).waitFor();
   }
   await host.getByRole("button", { name: "Close recordings", exact: true }).click();
+  if (traceSeats) seatTraces = await Promise.all(pages.map(async (page, index) => ({ cdp: await startSeatTrace(page), participant: seatNames[index] })));
   await host.getByRole("button", { name: "Start recording", exact: true }).click();
   await host.getByRole("button", { name: "Stop recording", exact: true }).waitFor();
   // Readiness waits poll on a timer, not requestAnimationFrame: a GPU-less CI
@@ -384,6 +460,30 @@ try {
     console.log(JSON.stringify({ event: "incremental-h264-video-confirmed", tracks: result.liveVideoFragments }));
   }
 
+  if (expectProgramHardware) {
+    const available = await host.evaluate(async mimeType => {
+      try {
+        const support = await VideoEncoder.isConfigSupported({ codec: "avc1.640028", width: 1920, height: 1080, bitrate: 20_000_000, framerate: 30, hardwareAcceleration: "prefer-hardware" });
+        return support.supported === true && /(?:Chrome|Chromium)\/\d+/.test(navigator.userAgent) && MediaRecorder.isTypeSupported(mimeType);
+      } catch { return false; }
+    }, PROGRAM_HARDWARE_MIME);
+    // MP4 must arrive in fragments while recording (folder writes and crash recovery).
+    const program = await host.waitForFunction(() => {
+      const row = window.__soak.recorders.find(candidate => candidate.started !== null
+        && candidate.settings.some(track => track.kind === "video" && track.width === 1920 && track.height === 1080));
+      return row && row.chunks >= 2 && row.stopped === null ? { mimeType: row.mimeType, chunks: row.chunks } : null;
+    }, undefined, { timeout: 15_000, polling: 500 });
+    const constructorFallback = (result.consoleWarnings || []).some(warning => warning.participant === seatNames[0]
+      && warning.message.includes("H.264 program recorder could not be created"));
+    result.programHardware = { available, constructorFallback, ...(await program.jsonValue()) };
+    await program.dispose();
+    const programType = result.programHardware.mimeType.replace(/\s+/g, "").toLowerCase();
+    assert.ok(available ? programType === PROGRAM_HARDWARE_MIME : programType.includes("vp9"),
+      constructorFallback ? "The native H.264 program constructor failed after the browser reported support"
+        : "The program recorder must match the reported H.264 recording capability");
+    console.log(JSON.stringify({ event: "program-recorder-confirmed", programHardware: result.programHardware }));
+  }
+
   if (!browserLocal) {
     const reconnectGuest = pages[1];
     await reconnectGuest.waitForFunction(seconds => window.__soak.recorders.some(row => row.started !== null && row.stopped === null && performance.now() - row.started >= seconds * 1000), Math.min(30, requestedSeconds / 3), { timeout: 60_000, polling: 500 });
@@ -408,6 +508,25 @@ try {
     console.log(JSON.stringify({ event: "guest-reconnected", reconnect: result.reconnect }));
   }
   await saveResult();
+  if (meshProbe) {
+    const seats = await Promise.all(pages.map((page, index) => page.evaluate(async participant => {
+      const streams = [];
+      for (const [peer, peerId] of window.__soak.peers) {
+        if (peer.connectionState !== "connected") continue;
+        const stats = await peer.getStats();
+        for (const report of stats.values()) {
+          if (report.type !== "outbound-rtp" || report.kind !== "video" || !report.framesEncoded) continue;
+          streams.push({ peerId, rid: report.rid ?? null, frames: report.framesEncoded, codec: stats.get(report.codecId)?.mimeType,
+            width: report.frameWidth, height: report.frameHeight, fps: report.framesPerSecond, encoder: report.encoderImplementation,
+            powerEfficient: report.powerEfficientEncoder, encodeMsPerFrame: report.totalEncodeTime * 1000 / report.framesEncoded,
+            limitation: report.qualityLimitationReason });
+        }
+      }
+      return { participant, streams };
+    }, seatNames[index])));
+    result.meshProbe = { mode: meshProbe, seats };
+    await saveResult();
+  }
   // This wait is the duration under test, not a sleep used to conceal readiness.
   await Promise.all(pages.map(page => page.waitForFunction(seconds => {
     const active = window.__soak.recorders.filter(row => row.started !== null && row.stopped === null);
@@ -427,6 +546,7 @@ try {
   clearInterval(progressTimer);
   console.log(JSON.stringify({ event: "waiting-for-source-checksums" }));
   await Promise.all(pages.map(page => page.waitForFunction(() => window.__soak.recorders.every(row => row.started === null || (row.stopped !== null && row.flushed)), undefined, { timeout: 120_000, polling: 500 })));
+  await finishSeatTraces();
   const sourceCaptures = (await Promise.all(pages.map((page, index) => page.evaluate(name =>
     window.__soak.recorders.filter(row => row.chunks > 0).map(({ id, mimeType, pipeline, usesOwnedCameraFrames, kinds, bytes, chunks, chunkChecksums }) => ({
       name, id, mimeType, pipeline, usesOwnedCameraFrames, kinds, bytes, chunks, chunkChecksums,
@@ -528,8 +648,11 @@ try {
       const expectedVideoSize = track.origin === "program" ? { width: 1920, height: 1080 }
         : track.kind === "iso" ? { width: 1280, height: 720 } : undefined;
       evidence.metrics = await probeRecording(file, { minimumSeconds: requestedSeconds, expectedVideoSize });
-      if (expectedVideoSize && (h264MimeType || expectWebCodecsH264 && matching.pipeline === "webcodecs")) {
-        assert.equal(evidence.metrics.timelines.find(stream => stream.kind === "video")?.codec, "h264", "Encoded H.264 video");
+      const hardwareProgram = expectProgramHardware && track.origin === "program" && result.programHardware?.available;
+      if (expectedVideoSize && (h264MimeType || expectWebCodecsH264 && matching.pipeline === "webcodecs" || hardwareProgram)) {
+        const video = evidence.metrics.timelines.find(stream => stream.kind === "video");
+        assert.equal(video?.codec, "h264", "Encoded H.264 video");
+        if (hardwareProgram) assert.equal(video.codecTag, "avc3", "Program MP4 preserves in-band H.264 configuration");
         assert.equal(evidence.metrics.timelines.find(stream => stream.kind === "audio")?.codec, "aac", "Encoded AAC audio");
       }
       if (track.kind === "iso" || track.origin === "program") assert.notEqual(evidence.metrics.avDriftMs, null, `${track.label} contains both A/V streams`);
@@ -556,8 +679,9 @@ try {
   result.errors.push(error.stack || String(error));
   console.error(error);
   process.exitCode = 1;
+  await finishSeatTraces().catch(() => {});
   await saveResult();
-  if (!browserLocal && pages[0]) result.failureFolder = await folderFiles(pages[0]).catch(failure => ({ error: String(failure) }));
+  if (!browserLocal && pages[0]) result.failureFolder = await folderFiles(pages[0], true).catch(failure => ({ error: String(failure) }));
   result.failureDiagnostics = await Promise.all(pages.map((page, index) => page.evaluate(participant => ({
     participant,
     recorders: window.__soak?.recorders.map(({ chunkChecksums, ...row }) => row),

@@ -43,7 +43,7 @@ import {
   type ProgressiveUploadTrackCompletion,
 } from '../utils/progressiveRecordingUpload.ts';
 import { reportClientError } from '../utils/clientErrorReporter.ts';
-import { preparePrimaryRecordingRecorder, stopPrimaryRecording, type PrimaryRecordingRecorder } from '../utils/primaryRecordingRecorder.ts';
+import { prepareProgramHardwareRecorder, preparePrimaryRecordingRecorder, stopPrimaryRecording, useProgramHardwareRecording, type PrimaryRecordingRecorder } from '../utils/primaryRecordingRecorder.ts';
 
 /** Audio rate beside a camera or screen track in a local recording. */
 const LOCAL_RECORDING_AUDIO_BITS_PER_SECOND = 256_000;
@@ -412,6 +412,9 @@ export function useLocalRecording(roomName = 'Studio') {
     const streamingRecorder = startOptions?.useStreamingEncoder && source.kind === 'iso'
       ? await preparePrimaryRecordingRecorder(stream, bitsPerSecond, LOCAL_RECORDING_AUDIO_BITS_PER_SECOND, true)
       : null;
+    const preparedRecorder = source.kind === 'program' && source.format !== 'wav' && useProgramHardwareRecording
+      ? await prepareProgramHardwareRecorder(stream, bitsPerSecond, LOCAL_RECORDING_AUDIO_BITS_PER_SECOND)
+      : streamingRecorder;
     if (source.format === 'wav') {
       // Lossless mic: prefer an unprocessed capture of the same microphone.
       const raw = await openRawMicrophone(source.rawDeviceId);
@@ -423,8 +426,8 @@ export function useLocalRecording(roomName = 'Studio') {
       // PcmWavRecorder implements the MediaRecorder surface used below.
       recorder = wav as unknown as MediaRecorder;
       mimeType = wav.mimeType;
-    } else if (streamingRecorder) {
-      recorder = streamingRecorder;
+    } else if (preparedRecorder) {
+      recorder = preparedRecorder;
       mimeType = recorder.mimeType;
     } else {
       mimeType = getMimeTypeForSource({ ...source, stream });
@@ -845,16 +848,19 @@ export function useLocalRecording(roomName = 'Studio') {
         stopFailed = true;
       }
       const stopTimelineAt = drainRequestedAt ?? timelineNow();
-      // Wait for MediaRecorder's final data event, including spontaneous stops.
-      const blob = await (stopFailed ? chunkStore.finish(recorder.mimeType) : trackRecorder.finished);
-      const stoppedAt = new Date(drainRequestedAt ?? Date.now()).toISOString();
+      const stoppedAt = new Date(stopTimelineAt).toISOString();
       const timeline = trackRecorder.capture.timeline;
       trackRecorder.capture = finalizeRecordingCaptureMetadata(
         timeline ? { ...trackRecorder.capture, timeline: stopCaptureTimeline(timeline, stopTimelineAt) } : trackRecorder.capture,
         stoppedAt,
       );
+      // Stop the sidecar at the capture boundary too. Saving the primary file
+      // can take time after its final data event.
+      const [blob, sidecar] = await Promise.all([
+        stopFailed ? chunkStore.finish(recorder.mimeType) : trackRecorder.finished,
+        stopWebCodecsSidecar(trackRecorder.webCodecsSidecar, stoppedAt),
+      ]);
       completeTransferTrack(trackRecorder, blob);
-      const sidecar = await stopWebCodecsSidecar(trackRecorder.webCodecsSidecar, stoppedAt);
       return { blob, sidecars: sidecar ? [sidecar] : [] };
     } finally { cleanup?.(); }
   };

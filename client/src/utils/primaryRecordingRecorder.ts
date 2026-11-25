@@ -1,4 +1,5 @@
 import { VIDEO_WEBM_MEDIA_RECORDER_TYPES } from './recordingMimeTypes.ts';
+export { prepareProgramHardwareRecorder } from './programHardwareRecording.ts';
 import type { StreamingWebCodecsRecorder } from './streamingWebCodecsRecorder.ts';
 
 export type PrimaryRecordingRecorder = MediaRecorder | StreamingWebCodecsRecorder;
@@ -6,6 +7,8 @@ export type PrimaryRecordingRecorder = MediaRecorder | StreamingWebCodecsRecorde
 const encoder = import.meta.env?.VITE_RECORDING_ENCODER;
 const profile = encoder === 'webcodecs-h264' ? 'h264' : encoder === 'webcodecs' || encoder === 'webcodecs-owned' ? 'vp9' : null;
 export const useStreamingPrimaryRecording = profile !== null;
+/** Opt in to probing for H.264 program capture. */
+export const useProgramHardwareRecording = encoder === 'program-hardware-h264';
 
 const BROWSER_DRAIN_MS = 200;
 

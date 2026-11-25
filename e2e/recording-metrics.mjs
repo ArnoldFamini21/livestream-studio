@@ -51,6 +51,7 @@ export function inspectPacketTimeline(probe, { maxGapSeconds = 1, maxDriftMs = 4
     if (spanSeconds < minimumSeconds) failures.push(`stream ${stream.index} recorded ${spanSeconds.toFixed(3)}s, expected at least ${minimumSeconds}s`);
     return {
       index: stream.index, kind: stream.codec_type, codec: stream.codec_name, packets: packets.length,
+      ...(stream.codec_tag_string ? { codecTag: stream.codec_tag_string } : {}),
       ...(stream.codec_type === "video" ? { width: stream.width, height: stream.height } : {}),
       firstSeconds: first, lastSeconds: last, lastPacketDurationSeconds, endSeconds: end, spanSeconds,
       mediaTimestampSpanSeconds, medianPacketGapSeconds: typicalDuration, tailPacketTimestamps,
@@ -83,7 +84,7 @@ export function inspectPacketTimeline(probe, { maxGapSeconds = 1, maxDriftMs = 4
 export async function probeRecording(file, options = {}) {
   const { stdout } = await execFileAsync(process.env.FFPROBE_PATH || "ffprobe", [
     "-v", "error", "-show_packets", "-show_streams", "-show_entries",
-    "packet=stream_index,pts_time,duration_time:stream=index,codec_type,codec_name,width,height", "-of", "json", file,
+    "packet=stream_index,pts_time,duration_time:stream=index,codec_type,codec_name,codec_tag_string,width,height", "-of", "json", file,
   ], { maxBuffer: 128 * 1024 * 1024 });
   return inspectPacketTimeline(JSON.parse(stdout), options);
 }

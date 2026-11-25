@@ -17,6 +17,7 @@ on:
         options:
           - browser
           - browser-drain
+          - program-hardware-h264
           - webcodecs
           - webcodecs-owned
           - webcodecs-h264
