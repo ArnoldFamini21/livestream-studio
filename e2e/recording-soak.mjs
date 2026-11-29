@@ -315,17 +315,23 @@ function installObserver({ folder, useVp8Fallback, h264MimeType, programMimeType
   };
   const nativePeer = window.RTCPeerConnection;
   function observeChannel(channel) {
-    const row = { channel, label: channel.label, opened: null, closed: null, messages: 0, receivedBytes: 0, sentMediaBytes: 0, sentMediaFrames: 0, control: [] };
+    const row = { channel, label: channel.label, opened: null, closed: null, messages: 0, receivedBytes: 0, sentMediaBytes: 0, sentMediaFrames: 0, control: [], rejections: [] };
     state.channels.push(row);
     function noteControl(direction, data) {
       if (row.label !== "rec-transfer" || typeof data !== "string") return;
       try {
         const message = JSON.parse(data);
         if (message.t === "ping" || message.t === "pong") return;
-        row.control.push({
+        const id = message.id ?? message.track?.id;
+        const record = {
           direction, kind: message.t, at: performance.now(), offset: message.offset,
           available: message.track?.available, trackCount: message.tracks?.length, ok: message.ok,
-        });
+          ...(typeof id === "string" && { trackId: id.slice(0, 128) }),
+          ...(typeof message.totalBytes === "number" && { totalBytes: message.totalBytes }),
+          ...(message.t === "done" && !message.ok && typeof message.error === "string" && { error: message.error.slice(0, 512) }),
+        };
+        row.control.push(record);
+        if (message.t === "done" && message.ok === false && row.rejections.length < 8) row.rejections.push(record);
         if (row.control.length > 40) row.control.shift();
       } catch { /* Only protocol state is recorded. */ }
     }
@@ -533,7 +539,8 @@ async function inspectUnfinishedTracks(page, entries, sources) {
       const match = await matchRecordingPrefix(row.file, row.bytes, candidates);
       if (match) {
         Object.assign(row, match);
-        if (match.verifiedBytes === row.bytes) row.sha256 = match.prefixSha256;
+        if (match.firstMismatch) row.checksumError = `Original chunk ${match.firstMismatch.index} beginning at byte ${match.firstMismatch.offset} failed its checksum.`;
+        else if (match.verifiedBytes === row.bytes) row.sha256 = match.prefixSha256;
       } else {
         row.checksumError = 'No whole original recorder chunks could be verified.';
       }
@@ -914,9 +921,7 @@ try {
   }
   if (!browserLocal && pages[0]) result.failureFolder = await folderFiles(pages[0], true).catch(failure => ({ error: String(failure) }));
   if (browserLocal && result.recorderInterruptions) result.failureFolder = await browserLocalTracks(true).catch(failure => ({ error: String(failure) }));
-  if (Array.isArray(result.failureFolder) && result.sourceChecksums) {
-    result.unfinishedTrackEvidence = await inspectUnfinishedTracks(pages[0], result.failureFolder, result.sourceChecksums);
-  }
+  await saveResult();
   result.failureDiagnostics = await Promise.all(pages.map((page, index) => page.evaluate(participant => ({
     participant,
     recorders: window.__soak?.recorders.map(({ chunkChecksums, ...row }) => row),
@@ -926,6 +931,10 @@ try {
     resources: window.__captureResources,
   }), seatNames[index]).catch(failure => ({ participant: seatNames[index], error: String(failure) }))));
   await saveResult();
+  if (Array.isArray(result.failureFolder) && result.sourceChecksums) {
+    result.unfinishedTrackEvidence = await inspectUnfinishedTracks(pages[0], result.failureFolder, result.sourceChecksums);
+    await saveResult();
+  }
   await Promise.allSettled(pages.map((page, index) => screenshot(page, artifactDir, `failure-${index}`)));
 } finally {
   clearInterval(progressTimer);

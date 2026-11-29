@@ -1,29 +1,57 @@
 import { createHash } from "node:crypto";
 
 /** Verify each original MediaRecorder chunk and hash the final file in one bounded stream pass. */
-export async function verifyRecordingChunks(buffers, expectedChunks) {
+export async function verifyRecordingChunks(buffers, expectedChunks, difference) {
   if (!expectedChunks.length) return null;
   const fileHash = createHash("sha256");
   let chunkHash = createHash("sha256");
   let chunkIndex = 0;
   let chunkBytes = 0;
+  let totalBytes = 0;
+  let prefixHash;
+  if (difference) Object.assign(difference, { verifiedBytes: 0, matchedChunks: 0, mismatchedChunks: 0, mismatchRanges: [] });
   for await (const buffer of buffers) {
-    fileHash.update(buffer);
+    if (!difference) fileHash.update(buffer);
     let offset = 0;
     while (offset < buffer.length) {
       const expected = expectedChunks[chunkIndex];
       if (!expected || !Number.isSafeInteger(expected.bytes) || expected.bytes < 1) return null;
       const length = Math.min(expected.bytes - chunkBytes, buffer.length - offset);
-      chunkHash.update(buffer.subarray(offset, offset + length));
+      const piece = buffer.subarray(offset, offset + length);
+      chunkHash.update(piece);
+      if (difference) fileHash.update(piece);
       chunkBytes += length;
+      totalBytes += length;
       offset += length;
       if (chunkBytes === expected.bytes) {
-        if (chunkHash.digest("hex") !== expected.sha256) return null;
+        const actual = chunkHash.digest("hex");
+        if (actual !== expected.sha256) {
+          if (!difference) return null;
+          difference.mismatchedChunks++;
+          difference.firstMismatch ??= { index: chunkIndex, offset: totalBytes - chunkBytes, bytes: chunkBytes, expected: expected.sha256, actual };
+          const previous = difference.mismatchRanges.at(-1);
+          if (previous?.lastIndex === chunkIndex - 1) {
+            previous.lastIndex = chunkIndex;
+            previous.endOffset = totalBytes;
+          } else if (difference.mismatchRanges.length < 16) {
+            difference.mismatchRanges.push({ firstIndex: chunkIndex, lastIndex: chunkIndex, offset: totalBytes - chunkBytes, endOffset: totalBytes });
+          }
+        } else if (difference) {
+          difference.matchedChunks++;
+          if (!difference.firstMismatch) {
+            difference.verifiedBytes = totalBytes;
+            prefixHash = fileHash.copy();
+          }
+        }
         chunkIndex += 1;
         chunkBytes = 0;
         chunkHash = createHash("sha256");
       }
     }
+  }
+  if (difference?.firstMismatch) {
+    difference.prefixSha256 = prefixHash?.digest("hex") ?? null;
+    return null;
   }
   return chunkIndex === expectedChunks.length ? fileHash.digest("hex") : null;
 }

@@ -24,6 +24,7 @@ export function observeSoakInterruption(stopHost, report) {
 /** A checkpoint can finish at a recorder chunk boundary, or inside the next
  * chunk. Only complete original chunks can be verified in a truncated file. */
 export async function matchRecordingPrefix(file, bytes, sources) {
+  let closest;
   for (const source of sources) {
     if (source.bytes < bytes) continue;
     let verifiedBytes = 0;
@@ -34,11 +35,15 @@ export async function matchRecordingPrefix(file, bytes, sources) {
       count++;
     }
     if (!verifiedBytes) continue;
-    const prefixSha256 = await verifyRecordingChunks(createReadStream(file, { end: verifiedBytes - 1 }), source.chunkChecksums.slice(0, count));
+    const difference = {};
+    const prefixSha256 = await verifyRecordingChunks(createReadStream(file, { end: verifiedBytes - 1 }), source.chunkChecksums.slice(0, count), difference);
     if (prefixSha256) return {
       participant: source.name, recorder: source.id, verifiedBytes, sourceBytes: source.bytes,
       prefixSha256, complete: verifiedBytes === bytes && bytes === source.bytes && count === source.chunks && source.flushed,
     };
+    if (difference.firstMismatch && (!closest || difference.matchedChunks > closest.matchedChunks)) {
+      closest = { participant: source.name, recorder: source.id, sourceBytes: source.bytes, complete: false, ...difference };
+    }
   }
-  return null;
+  return closest ?? null;
 }

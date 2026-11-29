@@ -53,6 +53,21 @@ test('failure evidence distinguishes complete, truncated, partially verified, an
     participant: 'Guest B', recorder: 1, sourceBytes: 6, verifiedBytes: 3, prefixSha256: sha('abc'), complete: false,
   });
   assert.equal((await inspect('abc')).complete, false);
-  assert.equal(await inspect('axcdef'), null);
+  const wrongFirst = await inspect('axcdef');
+  assert.equal(wrongFirst.verifiedBytes, 0);
+  assert.equal(wrongFirst.prefixSha256, null);
+  assert.equal(wrongFirst.firstMismatch.offset, 0);
+  assert.equal(wrongFirst.matchedChunks, 1);
   assert.equal(await inspect('ab'), null);
+  const chunks = ['abc', 'defg', 'hi', 'jk', 'lmn'];
+  const damaged = await inspect('abcxyzw!!jklmn', {
+    ...source, bytes: 14, chunks: chunks.length, chunkChecksums: chunks.map(chunk => ({ bytes: chunk.length, sha256: sha(chunk) })),
+  });
+  assert.equal(damaged.complete, false);
+  assert.equal(damaged.verifiedBytes, 3);
+  assert.equal(damaged.prefixSha256, sha('abc'));
+  assert.equal(damaged.matchedChunks, 3);
+  assert.equal(damaged.mismatchedChunks, 2);
+  assert.deepEqual(damaged.firstMismatch, { index: 1, offset: 3, bytes: 4, expected: sha('defg'), actual: sha('xyzw') });
+  assert.deepEqual(damaged.mismatchRanges, [{ firstIndex: 1, lastIndex: 2, offset: 3, endOffset: 9 }]);
 });
