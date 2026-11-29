@@ -16,6 +16,7 @@ import path from "node:path";
 import { startHarness, createStudio, joinStudio, admitGuest, stageGuest, eventually, screenshot, repoRoot } from "./harness.mjs";
 import { probeRecording } from "./recording-metrics.mjs";
 import { verifyAacPrimingEdit, verifyRecordingChunks } from "./recording-checksums.mjs";
+import { inspectActiveSoakCamera, inspectSoakCameraFile } from "./recording-camera-fixture.mjs";
 import { observeCaptureResources } from "./recording-resources.mjs";
 import { startSeatTrace, stopSeatTrace } from "./recording-trace.mjs";
 
@@ -29,6 +30,9 @@ assert.ok(!browserLocal || requestedSeconds < 1200, "Browser-local diagnostics r
 const traceSeats = process.env.SOAK_TRACE === "1";
 assert.ok(!traceSeats || requestedSeconds < 1200, "SOAK_TRACE requires a short SOAK_SECONDS and cannot qualify a release");
 const qualification = requestedSeconds >= 1200;
+const cameraFile = process.env.SOAK_CAMERA_Y4M;
+assert.ok(!cameraFile || !qualification, "SOAK_CAMERA_Y4M is a short capture-source comparison; use the normal camera for qualification");
+const cameraFixture = cameraFile ? await inspectSoakCameraFile(cameraFile) : null;
 const meshProbe = process.env.SOAK_MESH_PROBE || null;
 assert.ok(!meshProbe || (!qualification && ["observe", "single", "prefer-h264"].includes(meshProbe)), "SOAK_MESH_PROBE requires a short run and a supported probe");
 const useVp8Fallback = process.env.SOAK_COMPARE_VP8 === "1";
@@ -61,7 +65,7 @@ const encoderProfile = expectWebCodecsH264 ? "studio-webcodecs-h264"
   : useVp8Fallback ? "vp8-fallback"
   : h264MimeType ? "h264-aac-fallback"
   : programMimeType ? `program-${programMimeType}` : "studio-default";
-const result = { qualification, shareBrowserProcess, captureDestination: browserLocal ? "browser-local" : "host-folder", requestedSeconds, cameraPreset: "720p", encoderProfile, startedAt: new Date().toISOString(), passed: false, reconnect: null, tracks: [], errors: [] };
+const result = { qualification, shareBrowserProcess, captureDestination: browserLocal ? "browser-local" : "host-folder", requestedSeconds, cameraPreset: "720p", ...(cameraFixture ? { cameraFixture } : {}), encoderProfile, startedAt: new Date().toISOString(), passed: false, reconnect: null, tracks: [], errors: [] };
 await mkdir(path.join(artifactDir, "received"), { recursive: true });
 const seatNames = ["Soak Host", "Soak Guest A", "Soak Guest B"];
 const pages = [];
@@ -469,7 +473,7 @@ function exportBrowserLocalFile(page, track) {
 }
 
 try {
-  harness = await startHarness({ artifactDir, shareBrowserProcess, ...(process.env.SOAK_DIST_DIR ? { distDir: process.env.SOAK_DIST_DIR } : {}) });
+  harness = await startHarness({ artifactDir, shareBrowserProcess, cameraFile: cameraFixture?.path, ...(process.env.SOAK_DIST_DIR ? { distDir: process.env.SOAK_DIST_DIR } : {}) });
   const hostContext = await harness.browser("soak-host");
   await instrument(hostContext, seatNames[0], !browserLocal);
   const { page: host, studioId } = await createStudio(hostContext, { url: harness.url, name: "Three-seat recording soak", hostName: seatNames[0] });
@@ -512,6 +516,18 @@ try {
   progressTimer = setInterval(() => console.log(JSON.stringify({ event: "recording-progress", elapsedSeconds: Math.round((Date.now() - captureStarted) / 1000), requestedSeconds })), 30_000);
   console.log(JSON.stringify({ event: "recording-started", qualification, captureDestination: result.captureDestination, requestedSeconds, artifactDir }));
 
+  if (cameraFixture) {
+    result.cameraDevices = await Promise.all(pages.map(async (page, i) => ({
+      participant: seatNames[i], source: await page.evaluate(inspectActiveSoakCamera),
+    })));
+    await saveResult();
+    for (const { participant, source } of result.cameraDevices) {
+      assert.ok(source?.live && source.enumerated && source.width === cameraFixture.width && source.height === cameraFixture.height
+        && Math.abs(source.frameRate - cameraFixture.fps) < 0.1
+        && (source.label === cameraFixture.path || source.label === cameraFixture.name),
+      `${participant}'s recording must use the explicitly selected file-backed camera device`);
+    }
+  }
   if (expectWebCodecs) {
     const captures = await host.waitForFunction(() => {
       const video = window.__soak.recorders.filter(row => row.kinds.includes("video") && row.started !== null);

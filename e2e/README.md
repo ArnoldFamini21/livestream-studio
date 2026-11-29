@@ -65,6 +65,22 @@ content sync separately.
 By default each seat runs in its own Chromium process with a separate profile.
 Set `SOAK_SHARED_BROWSER=1` to use three isolated contexts in one browser when
 comparing contention on a single machine. The report records this setting.
+Set `SOAK_CAMERA_Y4M` to an existing progressive 1280×720, 30 fps I420 Y4M
+file for a short comparison with Chromium’s generated camera animation.
+The browser loops its frames through the native camera capture device. Each
+seat must record the selected device with its matching name, device ID, frame
+rate and dimensions. The result includes the fixture details and the three
+camera tracks. Use the same seat count, build and recording duration to compare
+the original camera’s delivered-frame counters, file packet gaps and CPU load.
+To replay two seconds of an earlier 720p camera take with the same picture content:
+
+```sh
+ffmpeg -nostdin -ss 1 -i "previous-camera.mp4" -t 2 -an -vf fps=30 \
+  -pix_fmt yuv420p -f yuv4mpegpipe "camera-720p.y4m"
+SOAK_CAMERA_Y4M="camera-720p.y4m" SOAK_SHARED_BROWSER=1 SOAK_SECONDS=35 \
+  VITE_RECORDING_ENCODER=paced-h264 npm run test:recording-soak
+```
+
 For the paced H.264 build, select `paced-h264` in the CI recording encoder list
 or set `VITE_RECORDING_ENCODER=paced-h264` for both the local build and the run.
 

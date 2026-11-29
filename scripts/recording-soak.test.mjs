@@ -144,3 +144,27 @@ test("native integrity permits exactly one AAC priming edit and detects changed 
   assert.equal(verifyAacPrimingEdit(original, wrongRate), null);
   assert.equal(verifyAacPrimingEdit(corrected, original), null);
 });
+
+test("camera diagnostics validate complete native 720p Y4M frames before opening browsers", async () => {
+  const { inspectSoakCameraFile } = await import("../e2e/recording-camera-fixture.mjs");
+  const { mkdtemp, open, rm, writeFile } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = await mkdtemp(join(tmpdir(), "soak-camera-"));
+  try {
+    const fixture = join(dir, "moving camera.y4m");
+    const header = Buffer.from("YUV4MPEG2 W1280 H720 F30:1 Ip A1:1 C420jpeg\n");
+    const frame = Buffer.alloc(1280 * 720 * 3 / 2);
+    await writeFile(fixture, Buffer.concat([header, Buffer.from("FRAME\n"), frame, Buffer.from("FRAME\n"), frame]));
+    assert.equal((await inspectSoakCameraFile(fixture)).frames, 2);
+    const handle = await open(fixture, "r+");
+    try { await handle.write("BROKEN", header.length + frame.length + 6, "ascii"); } finally { await handle.close(); }
+    await assert.rejects(inspectSoakCameraFile(fixture), /simple FRAME delimiter/);
+    await writeFile(fixture, Buffer.concat([header, Buffer.from("FRAME\n"), frame]));
+    await assert.rejects(inspectSoakCameraFile(fixture), /at least two complete frames/);
+    await writeFile(fixture, Buffer.concat([Buffer.from(header.toString().replace("F30:1", "F24:1")), Buffer.alloc(256)]));
+    await assert.rejects(inspectSoakCameraFile(fixture), /progressive 1280x720, 30 fps/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

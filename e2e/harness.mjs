@@ -22,7 +22,7 @@ export async function eventually(check, { timeout = 30_000, interval = 100, mess
 }
 
 /** Run the built application with no production accounts, credentials, or external services. */
-export async function startHarness({ artifactDir = process.env.E2E_ARTIFACT_DIR || path.join(repoRoot, 'output/e2e'), apiPort = Number(process.env.E2E_API_PORT || 3001), port = Number(process.env.E2E_PORT || 5199), reuseServer = process.env.E2E_REUSE_SERVER === '1', distDir = process.env.E2E_DIST_DIR || path.join(repoRoot, 'client/dist'), loopbackMediaPort, liveTokenSecret, shareBrowserProcess = false } = {}) {
+export async function startHarness({ artifactDir = process.env.E2E_ARTIFACT_DIR || path.join(repoRoot, 'output/e2e'), apiPort = Number(process.env.E2E_API_PORT || 3001), port = Number(process.env.E2E_PORT || 5199), reuseServer = process.env.E2E_REUSE_SERVER === '1', distDir = process.env.E2E_DIST_DIR || path.join(repoRoot, 'client/dist'), loopbackMediaPort, liveTokenSecret, shareBrowserProcess = false, cameraFile } = {}) {
   assert.ok(!reuseServer || !process.env.CI, 'CI must start isolated application servers');
   artifactDir = path.resolve(artifactDir);
   await mkdir(artifactDir, { recursive: true });
@@ -102,7 +102,8 @@ export async function startHarness({ artifactDir = process.env.E2E_ARTIFACT_DIR 
         ...contextOptions,
         executablePath: process.env.E2E_CHROMIUM_PATH || (process.platform === 'darwin' ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' : undefined),
         headless: process.env.E2E_HEADED !== '1', downloadsPath,
-        args: ['--use-fake-device-for-media-stream=fps=30', '--use-fake-ui-for-media-stream', '--autoplay-policy=no-user-gesture-required', '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows', `--disk-cache-dir=${path.join(scratch, `cache-${name}`)}`, ...extraArgs],
+        args: ['--use-fake-device-for-media-stream=fps=30', ...(cameraFile ? [`--use-file-for-fake-video-capture=${cameraFile}`] : []),
+          '--use-fake-ui-for-media-stream', '--autoplay-policy=no-user-gesture-required', '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows', `--disk-cache-dir=${path.join(scratch, `cache-${name}`)}`, ...extraArgs],
       });
       contexts.push(context);
       await context.route(/^https?:\/\//, route => {
