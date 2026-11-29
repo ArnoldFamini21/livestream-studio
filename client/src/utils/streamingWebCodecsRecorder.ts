@@ -1,4 +1,5 @@
 import type { AudioEncodingConfig, MediaStreamAudioTrackSource, MediaStreamVideoTrackSource, Output, VideoEncodingConfig } from 'mediabunny';
+import { createRecordingDeviceAudioSource } from './recordingDeviceAudioSource.ts';
 import { createRecordingMixedAudioSource } from './recordingMixedAudioSource.ts';
 import { createRecordingOwnedVideoSource } from './recordingOwnedVideoSource.ts';
 import { recordingPaintTrack, createRecordingPaintedVideoSource } from './recordingPaintedVideoSource.ts';
@@ -92,7 +93,9 @@ export class StreamingWebCodecsRecorder extends EventTarget {
   get paintedVideoStats() {
     return this.paintedVideo ? { ...this.paintedVideo.stats(), encodedFrames: this.encodedPaints } : null;
   }
-  private audio: MediaStreamAudioTrackSource | ReturnType<typeof createRecordingMixedAudioSource> = null;
+  private audio: MediaStreamAudioTrackSource | ReturnType<typeof createRecordingMixedAudioSource> | ReturnType<typeof createRecordingDeviceAudioSource> = null;
+  private deviceAudio: ReturnType<typeof createRecordingDeviceAudioSource> = null;
+  get deviceAudioClockStats() { return this.deviceAudio?.stats() ?? null; }
   private mixedAudio: ReturnType<typeof createRecordingMixedAudioSource> = null;
   get mixedAudioClockStats() { return this.mixedAudio?.stats() ?? null; }
   private readonly inputPcm = {
@@ -179,27 +182,38 @@ export class StreamingWebCodecsRecorder extends EventTarget {
     }
     const mixedAudio = paintedVideo && this.options.programMix
       ? createRecordingMixedAudioSource(this.audioTrack, audioConfig, this.library) : null;
-    const audio = mixedAudio ?? new MediaStreamAudioTrackSource(this.audioTrack, audioConfig);
-    output.addVideoTrack('source' in video ? video.source : video);
-    output.addAudioTrack('source' in audio ? audio.source : audio);
+    const deviceAudio = paintedVideo && !this.options.programMix
+      ? createRecordingDeviceAudioSource(this.audioTrack, audioConfig, this.library) : null;
+    const pcmAudio = mixedAudio ?? deviceAudio;
+    const audio = pcmAudio ?? new MediaStreamAudioTrackSource(this.audioTrack, audioConfig);
+    try {
+      output.addVideoTrack('source' in video ? video.source : video);
+      output.addAudioTrack('source' in audio ? audio.source : audio);
+    } catch (error) {
+      void pcmAudio?.stop();
+      throw error;
+    }
     this.output = output;
     this.video = video;
     this.ownedVideo = ownedVideo;
     this.paintedVideo = paintedVideo;
     this.audio = audio;
     this.mixedAudio = mixedAudio;
+    this.deviceAudio = deviceAudio;
     this.state = 'recording';
     void video.errorPromise.catch((error) => this.fail(error));
     void audio.errorPromise.catch((error) => this.fail(error));
-    this.starting = output.start();
+    try { this.starting = output.start(); }
+    catch (error) { this.starting = Promise.reject(error); }
     // Use the same monotonic origin as the live MediaStream audio source.
     const mapFirstTimestamp = (receivedAt: number) => {
-      if (mixedAudio) return receivedAt - mixedAudio.startedAt / 1000;
+      if (pcmAudio) return receivedAt - pcmAudio.startedAt / 1000;
       const timeline = output as Output & { _firstMediaStreamTimestamp?: number | null };
       timeline._firstMediaStreamTimestamp ??= receivedAt;
       return receivedAt - timeline._firstMediaStreamTimestamp;
     };
-    paintedVideo?.start(mapFirstTimestamp, this.starting);
+    paintedVideo?.start(mapFirstTimestamp, this.starting, deviceAudio?.startedAt);
+    deviceAudio?.start(this.starting);
     mixedAudio?.start(mapFirstTimestamp, this.starting);
     if (ownedVideo) {
       this.starting = this.starting.then(() => {
@@ -218,16 +232,18 @@ export class StreamingWebCodecsRecorder extends EventTarget {
   pause(): void {
     if (this.state !== 'recording') return;
     this.state = 'paused';
-    this.video?.pause();
-    this.audio?.pause();
+    const cutMs = performance.now();
+    this.video?.pause(cutMs);
+    this.audio?.pause(cutMs);
     this.dispatchEvent(new Event('pause'));
   }
 
   resume(): void {
     if (this.state !== 'paused') return;
     this.state = 'recording';
-    this.video?.resume();
-    this.audio?.resume();
+    const cutMs = performance.now();
+    this.video?.resume(cutMs);
+    this.audio?.resume(cutMs);
     this.dispatchEvent(new Event('resume'));
   }
 
@@ -236,9 +252,11 @@ export class StreamingWebCodecsRecorder extends EventTarget {
     this.state = 'inactive';
     // Close intake for both sources in this turn. Output.finalize drains both
     // encoders before it closes the muxer and the append-only byte stream.
-    this.video?.pause();
-    if (this.mixedAudio) void this.mixedAudio.stop();
-    else this.audio?.pause();
+    const cutMs = performance.now();
+    this.video?.pause(cutMs);
+    const pcmAudio = this.mixedAudio ?? this.deviceAudio;
+    if (pcmAudio) void pcmAudio.stop();
+    else this.audio?.pause(cutMs);
     void this.finish();
   }
 
@@ -290,9 +308,10 @@ export class StreamingWebCodecsRecorder extends EventTarget {
   }
 
   private async finish(): Promise<void> {
+    const pcmAudio = this.mixedAudio ?? this.deviceAudio;
     try {
       await this.starting;
-      if (this.mixedAudio) await this.mixedAudio.stop();
+      if (pcmAudio) await pcmAudio.stop();
       if (this.paintedVideo) await this.paintedVideo.stop();
       if (this.ownedVideo) await this.ownedVideo.stop();
       await this.output?.finalize();
@@ -301,7 +320,7 @@ export class StreamingWebCodecsRecorder extends EventTarget {
       this.fail(error);
       if (this.output?.state === 'started') await this.output.cancel().catch(() => {});
     } finally {
-      if (this.mixedAudio) await this.mixedAudio.stop();
+      if (pcmAudio) await pcmAudio.stop();
       if (this.timer !== null) clearInterval(this.timer);
       this.timer = null;
       // A failed muxer startup can skip the normal drain above. Release any

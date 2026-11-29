@@ -1,12 +1,10 @@
 import type { AudioEncodingConfig, AudioSample } from 'mediabunny';
 import { RecordingMixClock, recordingMixContext } from '../audio/recordingMixClock.ts';
+import { openRecordingAudioReader } from './recordingDeviceAudioSource.ts';
 import { RecordingMixPcm } from './recordingMixPcm.ts';
 import { RecordingMixContinuity } from './recordingMixContinuity.ts';
 
 type Library = Pick<typeof import('mediabunny'), 'AudioSample' | 'AudioSampleSource'>;
-type AudioProcessor = new (options: { track: MediaStreamTrack; maxBufferSize: number }) => {
-  readable: ReadableStream<AudioData>;
-};
 
 /** Web Audio destinations in Chromium timestamp the beginning of each PCM
  * block on the page clock. A browser using a different epoch keeps the
@@ -17,13 +15,10 @@ export function firstMixedAudioTimeMs(captured: number, arrived: number, started
 }
 
 export function createRecordingMixedAudioSource(track: MediaStreamTrack, config: AudioEncodingConfig, library: Library) {
-  const Processor = (globalThis as typeof globalThis & { MediaStreamTrackProcessor?: AudioProcessor }).MediaStreamTrackProcessor;
-  if (!Processor || typeof AudioData !== 'function') return null;
   const source = new library.AudioSampleSource(config);
   const startedAt = performance.now();
-  let reader: ReadableStreamDefaultReader<AudioData>;
-  try { reader = new Processor({ track, maxBufferSize: 32 }).readable.getReader(); }
-  catch { return null; }
+  const reader = openRecordingAudioReader(track);
+  if (!reader) return null;
   let pausedAtMs: number | null = null;
   let pausedMs = 0;
   let stopped = false;

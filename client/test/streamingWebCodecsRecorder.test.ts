@@ -34,12 +34,12 @@ function provideGlobals(context: TestContext, values: Record<string, unknown>) {
   }
 }
 
-function fixture(context: TestContext, profile?: StreamingWebCodecsRecorderProfile, direct = false, stableBetweenPaints = false, programMix = false) {
+function fixture(context: TestContext, profile?: StreamingWebCodecsRecorderProfile, direct = false, stableBetweenPaints = false, programMix = false, deviceAudio = false) {
   let now = 1000;
   if (direct) context.mock.method(performance, 'now', () => now);
   provideGlobals(context, { BlobEvent: TestBlobEvent, ErrorEvent: TestErrorEvent });
 
-  if (programMix) provideGlobals(context, {
+  if (programMix || deviceAudio) provideGlobals(context, {
     MediaStreamTrackProcessor: class { readable = new ReadableStream(); },
     AudioData: class {},
   });
@@ -52,7 +52,7 @@ function fixture(context: TestContext, profile?: StreamingWebCodecsRecorderProfi
     onEncodedSample?: (sample: { timestamp: number; numberOfFrames: number; sampleRate: number }) => void;
   };
   const sources: FakeSource[] = [];
-  const mixedAudioConfigs: TrackSourceOptions[] = [];
+  const pcmAudioConfigs: TrackSourceOptions[] = [];
   class FakeSource {
     paused = false;
     readonly errorPromise = new Promise<never>(() => {});
@@ -137,7 +137,7 @@ function fixture(context: TestContext, profile?: StreamingWebCodecsRecorderProfi
     VideoSample: FakeSample,
     MediaStreamVideoTrackSource: FakeSource,
     MediaStreamAudioTrackSource: FakeSource,
-    AudioSampleSource: class { constructor(config: TrackSourceOptions) { mixedAudioConfigs.push(config); } },
+    AudioSampleSource: class { constructor(config: TrackSourceOptions) { pcmAudioConfigs.push(config); } },
     AppendOnlyStreamTarget: FakeTarget,
     WebMOutputFormat: FakeFormat,
     Mp4OutputFormat: FakeFormat,
@@ -157,7 +157,7 @@ function fixture(context: TestContext, profile?: StreamingWebCodecsRecorderProfi
   recorder.ondataavailable = ({ data }) => chunks.push(data);
   context.after(() => { slowAdds = false; for (const release of blockedAdds) release(); recorder.stop(); releaseDrain(); releaseEncoder(); });
   return {
-    recorder, sources, mixedAudioConfigs, chunks, started, stopped, releaseDrain, isDraining: () => draining, getFormatOptions: () => formatOptions,
+    recorder, sources, pcmAudioConfigs, chunks, started, stopped, releaseDrain, isDraining: () => draining, getFormatOptions: () => formatOptions,
     paint(id: number, at: number) { now = at; canvas.paintId = id; notify?.(); },
     changeCanvas(id: number) { canvas.paintId = id; },
     slowEncoder() { slowAdds = true; },
@@ -195,10 +195,12 @@ test('streaming recorder forwards original bytes and waits for both encoder tail
 
 for (const programMix of [false, true]) {
   test(`H.264/Opus measures the PCM submitted by the ${programMix ? 'program mix' : 'camera microphone'}`, async context => {
-    const run = fixture(context, 'h264-opus', true, false, programMix);
+    const run = fixture(context, 'h264-opus', true, false, programMix, !programMix);
     run.recorder.start();
     await run.started;
-    const config = programMix ? run.mixedAudioConfigs[0] : run.sources.find(source => source.options.codec === 'opus')?.options;
+    assert.equal(Boolean(run.recorder.deviceAudioClockStats), !programMix);
+    assert.equal(Boolean(run.recorder.mixedAudioClockStats), programMix);
+    const config = run.pcmAudioConfigs[0];
     assert.ok(config?.onEncodedSample);
     assert.equal(run.recorder.encoderPcmStats?.firstTimestampSeconds, null);
     config.onEncodedSample({ timestamp: 0.5, numberOfFrames: 240, sampleRate: 48_000 });

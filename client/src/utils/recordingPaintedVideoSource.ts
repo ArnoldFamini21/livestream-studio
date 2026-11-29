@@ -172,9 +172,9 @@ export function createRecordingPaintedVideoSource(
     } catch (reason) { fail(reason); }
   }
 
-  function pause() {
+  function pause(atMs = performance.now()) {
     if (pausedAtMs !== null || stopped) return;
-    pausedAtMs = performance.now();
+    pausedAtMs = atMs;
     if (!latest) return;
     try {
       // Freeze on the user's cut, before a paused camera can paint black or
@@ -189,23 +189,22 @@ export function createRecordingPaintedVideoSource(
     source,
     errorPromise,
     stats: () => ({ ...stats }),
-    start(mapFirst: (seconds: number) => number, outputReady: Promise<void>) {
+    start(mapFirst: (seconds: number) => number, outputReady: Promise<void>, startAtMs = performance.now()) {
       mapFirstTimestamp = mapFirst;
       ready = outputReady;
       void ready.catch(reason => { encoderFailed = true; fail(reason); });
       track.listeners.add(paint);
-      const now = performance.now();
       if (track.lastPaintMs === null) return;
-      stats.startPaintAgeMs = now - track.lastPaintMs;
+      stats.startPaintAgeMs = startAtMs - track.lastPaintMs;
       if (stats.startPaintAgeMs >= 0 && stats.startPaintAgeMs <= MAX_START_IMAGE_AGE_MS) {
-        paint(now, true);
+        paint(startAtMs, true);
         stats.includedStartImage = !failed;
       }
     },
     pause,
-    resume() {
+    resume(atMs = performance.now()) {
       if (pausedAtMs === null || stopped) return;
-      pausedMs += performance.now() - pausedAtMs;
+      pausedMs += atMs - pausedAtMs;
       pausedAtMs = null;
     },
     async stop() {
