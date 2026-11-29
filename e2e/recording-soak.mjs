@@ -627,18 +627,18 @@ try {
   progressTimer = setInterval(() => console.log(JSON.stringify({ event: "recording-progress", elapsedSeconds: Math.round((Date.now() - captureStarted) / 1000), requestedSeconds })), 30_000);
   console.log(JSON.stringify({ event: "recording-started", qualification, captureDestination: result.captureDestination, requestedSeconds, artifactDir }));
 
-  if (cameraFixture || distinctCameras) {
+  if (cameraFixture || distinctCameras || (expectWebCodecsOpus && !shareBrowserProcess)) {
     result.cameraDevices = await Promise.all(pages.map(async (page, i) => ({
       participant: seatNames[i], source: await page.evaluate(inspectActiveSoakCamera),
     })));
     await saveResult();
     for (const { participant, source } of result.cameraDevices) {
-      const expectedLabel = cameraLabel(seatNames.indexOf(participant));
-      const labelMatches = distinctCameras ? source?.label === expectedLabel
-        : [cameraFixture.path, cameraFixture.name].includes(source?.label);
+      // Separate browser processes each own a camera service with its own default device.
+      const expectedLabel = cameraLabel(seatNames.indexOf(participant)) ?? cameraFixture?.name ?? "fake_device_0";
+      const labelMatches = source?.label === expectedLabel || Boolean(cameraFixture && source?.label === cameraFixture.path);
       assert.ok(source?.live && source.enumerated && source.width === 1280 && source.height === 720
         && Math.abs(source.frameRate - 30) < 0.1 && labelMatches,
-      `${participant}'s recording must use the selected native 720p30 camera (${expectedLabel || cameraFixture.name}): ${JSON.stringify(source)}`);
+      `${participant}'s recording must use the selected native 720p30 camera (${expectedLabel}): ${JSON.stringify(source)}`);
     }
   }
   if (expectWebCodecs) {
