@@ -3,12 +3,14 @@ import { RecordingMixClock, recordingMixContext } from '../audio/recordingMixClo
 import { openRecordingAudioReader } from './recordingDeviceAudioSource.ts';
 import { RecordingMixPcm } from './recordingMixPcm.ts';
 import { RecordingMixContinuity } from './recordingMixContinuity.ts';
+import { copyRecordingAudioSuffix, preStartFrameCount } from './recordingAudioCut.ts';
 
 type Library = Pick<typeof import('mediabunny'), 'AudioSample' | 'AudioSampleSource'>;
 
 /** Web Audio destinations in Chromium timestamp the beginning of each PCM
  * block on the page clock. A browser using a different epoch keeps the
- * arrival-based mapping. An initial block spanning Start retains every sample. */
+ * arrival-based mapping. A pre-Start crop additionally requires a reading
+ * from the actual mix context on the page clock. */
 export function firstMixedAudioTimeMs(captured: number, arrived: number, started: number, duration: number): number {
   if (!Number.isFinite(captured) || captured < started - duration || captured > arrived) return arrived;
   return Math.max(started, captured);
@@ -23,6 +25,7 @@ export function createRecordingMixedAudioSource(track: MediaStreamTrack, config:
   let pausedMs = 0;
   let stopped = false;
   let offsetMs: number | null = null;
+  let verifiedStartClock = false;
   let reading: Promise<void> | null = null;
   let stopping: Promise<void> | null = null;
   let reject!: (reason: unknown) => void;
@@ -49,6 +52,10 @@ export function createRecordingMixedAudioSource(track: MediaStreamTrack, config:
     stoppedAtMs: null as number | null,
     firstSourceMs: null as number | null,
     firstBlockFrames: 0,
+    framesBeforeStart: 0,
+    firstKeptSourceMs: null as number | null,
+    firstOutputMs: null as number | null,
+    startAnchor: null as 'mix-context' | 'source-timestamp' | 'arrival' | null,
     firstBlockArrivedMs: null as number | null,
     lastSourceMs: null as number | null,
     lastSourceEndMs: null as number | null,
@@ -78,7 +85,7 @@ export function createRecordingMixedAudioSource(track: MediaStreamTrack, config:
     if (tail) await addPcm(tail.data, tail.frames);
   }
 
-  async function writeBlock({ block, stamp, arrived, capture }: Input, sample: AudioSample, gapMs: number) {
+  function noteNativeBlock(block: AudioData, arrived: number) {
     const frames = block.numberOfFrames;
     const duration = frames * 1000 / block.sampleRate;
     // Bounded timing evidence for the real destination's callback cadence.
@@ -87,6 +94,20 @@ export function createRecordingMixedAudioSource(track: MediaStreamTrack, config:
     if (firstBlockTimings.length < 32) firstBlockTimings.push(timing);
     finalBlockTimings[finalTimingIndex] = timing;
     finalTimingIndex = (finalTimingIndex + 1) % 8;
+    if (stats.firstSourceMs === null) {
+      stats.firstSourceMs = timing.rawMs;
+      stats.firstBlockFrames = frames;
+      stats.firstBlockArrivedMs = arrived;
+    }
+    stats.lastSourceMs = timing.rawMs;
+    stats.lastSourceEndMs = timing.rawMs + duration;
+    stats.lastBlockFrames = frames;
+    stats.lastBlockArrivedMs = arrived;
+  }
+
+  async function writeBlock({ block, stamp, arrived, capture }: Input, sample: AudioSample, gapMs: number) {
+    const frames = block.numberOfFrames;
+    const duration = frames * 1000 / block.sampleRate;
     if (gapMs) {
       await finishInterval();
       clock.reset();
@@ -98,15 +119,6 @@ export function createRecordingMixedAudioSource(track: MediaStreamTrack, config:
     sampleRate = block.sampleRate;
     stats.inputFrames += frames;
     stats.inputDurationMs += duration;
-    if (stats.firstSourceMs === null) {
-      stats.firstSourceMs = block.timestamp / 1000;
-      stats.firstBlockFrames = frames;
-      stats.firstBlockArrivedMs = arrived;
-    }
-    stats.lastSourceMs = block.timestamp / 1000;
-    stats.lastSourceEndMs = block.timestamp / 1000 + duration;
-    stats.lastBlockFrames = frames;
-    stats.lastBlockArrivedMs = arrived;
     const rate = clock.observe(frames, sampleRate, arrived, capture);
     if (rate !== null) {
       calibrated = true;
@@ -149,20 +161,40 @@ export function createRecordingMixedAudioSource(track: MediaStreamTrack, config:
   async function read(mapFirst: (seconds: number) => number, ready: Promise<void>) {
     try {
       while (!stopped) {
-        const { done, value: block } = await reader.read();
+        const { done, value } = await reader.read();
         if (done) break;
+        let block = value;
         let transferred = false;
         try {
           if (stopped) continue;
-          const rawMs = block.timestamp / 1000;
+          let rawMs = block.timestamp / 1000;
           const arrived = performance.now();
           if (pausedAtMs !== null) continue;
-          if (offsetMs === null) {
-            const first = firstMixedAudioTimeMs(rawMs, arrived, startedAt, block.numberOfFrames * 1000 / block.sampleRate);
-            offsetMs = Math.max(0, mapFirst(first / 1000) * 1000 - pausedMs) - rawMs;
-          }
-          const stamp = rawMs + offsetMs;
+          noteNativeBlock(block, arrived);
           const capture = clock.capture(arrived);
+          if (offsetMs === null) {
+            const duration = block.numberOfFrames * 1000 / block.sampleRate;
+            if (capture !== false) verifiedStartClock = capture !== null;
+            const pageTimestamp = Number.isFinite(rawMs) && rawMs > 0 && rawMs >= startedAt - duration && rawMs <= arrived;
+            const trusted = pageTimestamp && verifiedStartClock && pausedMs === 0;
+            stats.startAnchor = trusted ? 'mix-context' : pageTimestamp ? 'source-timestamp' : 'arrival';
+            if (trusted) {
+              const omitted = preStartFrameCount(block, startedAt);
+              stats.framesBeforeStart += omitted;
+              if (omitted === block.numberOfFrames) continue;
+              if (omitted > 0) {
+                rawMs += omitted * 1000 / block.sampleRate;
+                const kept = copyRecordingAudioSuffix(block, omitted);
+                block.close();
+                block = kept;
+              }
+            }
+            const first = trusted ? rawMs : firstMixedAudioTimeMs(rawMs, arrived, startedAt, duration);
+            offsetMs = Math.max(0, mapFirst(first / 1000) * 1000 - pausedMs) - rawMs;
+            stats.firstKeptSourceMs = rawMs;
+            stats.firstOutputMs = rawMs + offsetMs;
+          }
+          const stamp = Math.max(0, rawMs + offsetMs);
           const formatChanged = inputRate !== 0 && (inputRate !== block.sampleRate || inputChannels !== block.numberOfChannels);
           const separate = newSegment || formatChanged;
           newSegment = false;
