@@ -293,6 +293,25 @@ Every deploy verifies the static client cache headers after publishing to Hostin
 
 The Render service verification also creates a disposable studio and requires the signaling API to return a valid private `hostToken`. This catches the production failure where the home page reports that a studio was created but host access was not returned.
 
+### Activate or roll back the recording profile
+
+In GitHub **Settings → Secrets and variables → Actions → Variables**, set the
+repository variable `STUDIO_RECORDING_ENCODER` to `webcodecs-h264-opus` to
+enable the H.264/Opus recorder on supported cameras and program
+mixes. Each unsupported capture uses the browser recorder. Set the variable to
+`browser` or remove it to roll back. Missing and unrecognized values select the
+browser recorder.
+
+The variable takes effect when the client is rebuilt and published. After
+either change, dispatch **Build and Deploy to Hostinger** from `main` with only
+`deploy_client` enabled. This waits for any active broadcast and publishes the
+static client. From a checkout of this repository, the equivalent command is
+
+```sh
+gh workflow run deploy.yml --ref main -f deploy_client=true -f deploy_signaling=false \
+  -f deploy_media=false -f verify_services=false -f deploy_while_live=false
+```
+
 ### Manual Render Redeploy
 
 If Hostinger is current but Render is stale, run the **Build and Deploy to Hostinger** workflow manually from GitHub Actions. Use these inputs:

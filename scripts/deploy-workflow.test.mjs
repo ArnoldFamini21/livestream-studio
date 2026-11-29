@@ -27,6 +27,23 @@ const all = steps();
 const find = (name) => all.find((step) => step.name === name);
 const indexOf = (name) => all.findIndex((step) => step.name === name);
 
+test('only the exact qualified repository variable enables the production recording profile', () => {
+  const build = find('Build client').text;
+  assert.match(build, /^ +REQUESTED_RECORDING_ENCODER: \$\{\{ vars\.STUDIO_RECORDING_ENCODER \}\}$/m);
+  // Exercise the workflow's own shell selection without building the app.
+  const command = /^ {8}run: \|\n((?: {10}[^\n]+\n)+)/m.exec(build)[1];
+  assert.match(command, /^ +npm run -w client build$/m);
+  const stub = 'npm() { printf "%s" "$VITE_RECORDING_ENCODER"; }\n';
+  for (const [value, expected] of [
+    [undefined, 'browser'], ['browser', 'browser'], ['webcodecs-h264', 'browser'],
+    ['WEBCODECS-H264-OPUS', 'browser'], [' webcodecs-h264-opus', 'browser'],
+    ['webcodecs-h264-opus', 'webcodecs-h264-opus'],
+  ]) {
+    const env = value === undefined ? {} : { REQUESTED_RECORDING_ENCODER: value };
+    assert.equal(execFileSync('sh', ['-eu', '-c', stub + command], { env, encoding: 'utf8' }), expected);
+  }
+});
+
 test('the hold step exists exactly once and runs the wait command', () => {
   assert.equal(all.filter((step) => step.name === HOLD).length, 1);
   assert.match(find(HOLD).text, /run: node scripts\/wait-for-idle-media\.mjs\s*$/m);

@@ -123,8 +123,14 @@ jobs:
         run: npm run test --workspaces
 
       - name: Build client
-        run: npm run -w client build
+        run: |
+          export VITE_RECORDING_ENCODER=browser
+          if [ "${REQUESTED_RECORDING_ENCODER:-}" = 'webcodecs-h264-opus' ]; then
+            export VITE_RECORDING_ENCODER=webcodecs-h264-opus
+          fi
+          npm run -w client build
         env:
+          REQUESTED_RECORDING_ENCODER: ${{ vars.STUDIO_RECORDING_ENCODER }}
           VITE_RELEASE: ${{ github.sha }}
           VITE_GOOGLE_CLIENT_ID: ${{ vars.VITE_GOOGLE_CLIENT_ID }}
           VITE_GOOGLE_APP_ID: ${{ vars.VITE_GOOGLE_APP_ID }}
