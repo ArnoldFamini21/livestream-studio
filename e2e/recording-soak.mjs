@@ -662,9 +662,14 @@ try {
       await captures.dispose();
       return rows.map(row => ({ ...row, participant: seatNames[index] }));
     }))).flat();
-    assert.ok(result.liveWebCodecsRecorders.every(row => row.pipeline === "webcodecs"), "The selected cameras and program must use the studio WebCodecs encoder");
-    if (expectWebCodecsOpus) assert.ok(result.liveWebCodecsRecorders.every(row => row.usesPaintedVideoFrames), "All cameras and the program must record their completed paints directly");
-    console.log(JSON.stringify({ event: "incremental-webcodecs-video-confirmed", tracks: result.liveWebCodecsRecorders }));
+    const unexpected = result.liveWebCodecsRecorders.filter(row => row.pipeline !== "webcodecs" || (expectWebCodecsOpus && !row.usesPaintedVideoFrames));
+    // A live fallback is a qualification failure. Let healthy recorders finish
+    // so their final files, transfer receipts and packet timing remain testable.
+    if (unexpected.length) {
+      result.errors.push(`The requested video recorder did not start for ${unexpected.map(row => `${row.participant} (${row.mimeType})`).join(", ")}`);
+      await saveResult();
+    }
+    console.log(JSON.stringify({ event: unexpected.length ? "recording-profile-mismatch" : "incremental-webcodecs-video-confirmed", tracks: result.liveWebCodecsRecorders }));
   }
 
   if (h264MimeType) {
