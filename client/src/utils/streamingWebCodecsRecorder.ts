@@ -95,6 +95,12 @@ export class StreamingWebCodecsRecorder extends EventTarget {
   private audio: MediaStreamAudioTrackSource | ReturnType<typeof createRecordingMixedAudioSource> = null;
   private mixedAudio: ReturnType<typeof createRecordingMixedAudioSource> = null;
   get mixedAudioClockStats() { return this.mixedAudio?.stats() ?? null; }
+  private readonly inputPcm = {
+    blocks: 0, frames: 0, durationSeconds: 0,
+    firstTimestampSeconds: null as number | null, lastTimestampSeconds: null as number | null,
+    lastEndSeconds: null as number | null, firstSampleRate: null as number | null, lastSampleRate: null as number | null,
+  };
+  get encoderPcmStats() { return this.options.profile === 'h264-opus' ? { ...this.inputPcm } : null; }
   private starting: Promise<void> | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
   private pending: Blob[] = [];
@@ -155,6 +161,22 @@ export class StreamingWebCodecsRecorder extends EventTarget {
       bitrate: this.options.audioBitsPerSecond,
       onEncodedPacket: (packet) => this.notePacket('audio', packet),
     };
+    if (this.options.profile === 'h264-opus') {
+      // MediaBunny calls this after any resampling or gap fill, immediately
+      // before encoder submission. Keep counts without retaining PCM samples.
+      audioConfig.onEncodedSample = ({ timestamp, numberOfFrames, sampleRate }) => {
+        const duration = numberOfFrames / sampleRate;
+        const stats = this.inputPcm;
+        stats.blocks++;
+        stats.frames += numberOfFrames;
+        stats.durationSeconds += duration;
+        stats.firstTimestampSeconds ??= timestamp;
+        stats.firstSampleRate ??= sampleRate;
+        stats.lastTimestampSeconds = timestamp;
+        stats.lastSampleRate = sampleRate;
+        stats.lastEndSeconds = timestamp + duration;
+      };
+    }
     const mixedAudio = paintedVideo && this.options.programMix
       ? createRecordingMixedAudioSource(this.audioTrack, audioConfig, this.library) : null;
     const audio = mixedAudio ?? new MediaStreamAudioTrackSource(this.audioTrack, audioConfig);
