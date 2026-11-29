@@ -60,7 +60,8 @@ import { SfuSocketSession } from '../utils/sfuSocket.ts';
 import { getSfuSessionParticipantId, mergeSfuMediaWithMeshFallback, shouldUseSeparateScreenShare, type SfuTransportStatus } from '../utils/sfuRuntime.ts';
 import { useVirtualBackground, type VirtualBackgroundConfig } from '../hooks/useVirtualBackground.ts';
 import { PROGRAM_AUDIO_BITS_PER_SECOND, PROGRAM_VIDEO_BITS_PER_SECOND, useRecording, type RecordingStreamInput } from '../hooks/useRecording.ts';
-import { preparePrimaryRecordingRecorder, useStreamingPrimaryRecording } from '../utils/primaryRecordingRecorder.ts';
+import { prepareProgramHardwareRecorder, preparePrimaryRecordingRecorder, useFlushableOpusRecording, usePacedCameraRecording, useProgramHardwareRecording, useStreamingPrimaryRecording } from '../utils/primaryRecordingRecorder.ts';
+import { warmRecordingH264Encoder } from '../utils/warmRecordingH264Encoder.ts';
 import { useScreenShare } from '../hooks/useScreenShare.ts';
 import { useLocalRecording, type LocalRecordingSource } from '../hooks/useLocalRecording.ts';
 import { useRecordingWorkflow } from '../hooks/useRecordingWorkflow.ts';
@@ -203,7 +204,7 @@ import {
 import { buildGuestInviteUrl, buildSecureGuestInviteUrl } from '../utils/inviteLinks.ts';
 import { buildCoHostInviteUrl } from '../utils/inviteTokens.ts';
 import { createCachedTokenSource } from '../utils/presentationRenderToken.ts';
-import { getStudioRecordingStatus } from '../utils/studioRecordingStatus.ts';
+import { getRecordingNotice, getStudioRecordingStatus } from '../utils/studioRecordingStatus.ts';
 import {
   buildLiveSessionSummary,
   getLiveStreamElapsedSeconds,
@@ -1021,6 +1022,8 @@ export function StudioRoom() {
   // A short on-stage countdown before a recording starts. Escape or Cancel
   // stops it, so a misclick never produces a stray take.
   const [recordingCountdown, setRecordingCountdown] = useState<number | null>(null);
+  const [programRecordingPreparing, setProgramRecordingPreparing] = useState(false);
+  const programRecordingStartRef = useRef<AbortController | null>(null);
   // The host's countdown as guests see it (one message from the host, ticked locally).
   const { value: remoteRecordingCountdown, start: startRemoteRecordingCountdown, stop: stopRemoteRecordingCountdown } = useRecordingCountdownMirror();
   const isPortraitPhone = useIsPortraitPhone();
@@ -1046,7 +1049,29 @@ export function StudioRoom() {
     }, 1000);
     recordingCountdownCancelRef.current = () => finish(false);
   }), []);
-  useEffect(() => () => recordingCountdownCancelRef.current?.(), []);
+  const prepareRecordingStart = useCallback((primeCompositor: boolean) => {
+    const pending = new AbortController();
+    programRecordingStartRef.current = pending;
+    if (primeCompositor) setProgramRecordingPreparing(true);
+    return pending;
+  }, []);
+  const finishRecordingPreparation = useCallback((pending: AbortController) => {
+    pending.abort();
+    programRecordingStartRef.current = null;
+    setProgramRecordingPreparing(false);
+  }, []);
+  const cancelRecordingStart = useCallback(() => {
+    const pending = programRecordingStartRef.current;
+    if (!pending || pending.signal.aborted) return false;
+    pending.abort();
+    setProgramRecordingPreparing(false);
+    recordingCountdownCancelRef.current?.();
+    return true;
+  }, []);
+  useEffect(() => () => {
+    programRecordingStartRef.current?.abort();
+    recordingCountdownCancelRef.current?.();
+  }, []);
   const [showProducerPanel, setShowProducerPanel] = useState(false);
   const [showWebinarQA, setShowWebinarQA] = useState(false);
   const [showPolls, setShowPolls] = useState(false);
@@ -1202,6 +1227,7 @@ export function StudioRoom() {
   const [backgroundExportCount, setBackgroundExportCount] = useState(0);
   const [localRecordingFinalizing, setLocalRecordingFinalizing] = useState(false);
   const recordingActionRef = useRef(false);
+  const localRecordingStartingRef = useRef(false);
   const [participantRecordingFinalizing, setParticipantRecordingFinalizing] = useState(false);
   const [sessionRecordingElapsed, setSessionRecordingElapsed] = useState(0);
 
@@ -1394,7 +1420,12 @@ export function StudioRoom() {
     updateAudioProcessing,
     updateVideoQuality,
     onAudioOutputDeviceChange,
-  } = useMediaDevices(cameraOnly);
+  } = useMediaDevices(cameraOnly, usePacedCameraRecording || useFlushableOpusRecording ? broadcastAudioBus.getContext : undefined);
+  useEffect(() => {
+    if (useFlushableOpusRecording && rawLocalStream?.getVideoTracks().some(track => track.readyState === 'live')) {
+      void warmRecordingH264Encoder();
+    }
+  }, [rawLocalStream]);
 
   // Virtual webcam background (Zoom-style). Off by default; persists across sessions.
   const [vbConfig, setVbConfig] = useState<VirtualBackgroundConfig>(() => {
@@ -1694,18 +1725,17 @@ export function StudioRoom() {
     timer: null,
   });
 
-  useEffect(() => {
-    const warning = programStorageWarning || localStorageWarning || participantStorageWarning;
-    if (warning) addToast(warning, 'warning');
-  }, [programStorageWarning, localStorageWarning, participantStorageWarning, addToast]);
-
   const effectiveAudioEnabled = audioEnabled && Boolean(localStream?.getAudioTracks()[0]?.enabled);
   const effectiveVideoEnabled = videoEnabled && Boolean(localStream?.getVideoTracks()[0]?.enabled);
   const isHostOrCoHost = isStudioOperator(myParticipant);
   const canUseOperatorControls = canUseAdmittedOperatorControls(myParticipant);
   const canControlRecording = canControlStudioRecording(myParticipant);
+  useEffect(() => {
+    const notice = getRecordingNotice([programStorageWarning, localStorageWarning, participantStorageWarning], canControlRecording);
+    if (notice) addToast(notice.message, notice.type);
+  }, [programStorageWarning, localStorageWarning, participantStorageWarning, canControlRecording, addToast]);
+
   const [privateRecoveryReady, setPrivateRecoveryReady] = useState(false);
-  const [privateRecoverySelected, setPrivateRecoverySelected] = useState(false);
   const [guestRecoveryAvailable, setGuestRecoveryAvailable] = useState(false);
   const recoveryRoomName = useRef('Studio');
   recoveryRoomName.current = room?.name || 'Studio';
@@ -1715,7 +1745,6 @@ export function StudioRoom() {
   const maySetPrivateRecovery = myParticipant?.role === 'host' && Boolean(roomHostToken);
   useEffect(() => {
     setPrivateRecoveryReady(false);
-    setPrivateRecoverySelected(false);
     if (!maySetPrivateRecovery) return;
     const request = new AbortController();
     void privateRecoveryAvailable(request.signal).then(ready => {
@@ -1746,6 +1775,7 @@ export function StudioRoom() {
     participants,
     cloudAvailable: mediaServerHealth.status !== 'unavailable' && mediaServerHealth.recordingStorage?.ready === true,
     reviewOpen: showRecordingPanel,
+    savingTakeId: programRecordingFinalizing || participantRecordingFinalizing ? sessionRecordingSessionId : null,
     keepAwake: isRecording || isLive || testStreamOnAir || isLocalRecording || isParticipantLocalRecording || myParticipant?.status === 'on-stage',
     getLocalTracks: getParticipantTransferTracks,
     localTracksVersion: participantTransferVersion,
@@ -2090,10 +2120,10 @@ export function StudioRoom() {
     chatOverlay: compositorChatOverlay,
     widgetCaptureSources: widgetTabCapture.sourcesRef,
   };
-  const { compositeStreamRef, compositeCanvasRef } = useCompositor({
+  const { compositeStreamRef, compositeCanvasRef, waitForProgramFrames } = useCompositor({
     ...composition,
     containerRef: stageRef,
-    isActive: shouldRunCompositor({ live: isLive || testStreamOnAir, mixRecording: isRecording, localRecording: isLocalRecording, programReturn: programReturnDemand.video }),
+    isActive: programRecordingPreparing || shouldRunCompositor({ live: isLive || testStreamOnAir, mixRecording: isRecording && !programRecordingFinalizing, localRecording: isLocalRecording && !localRecordingFinalizing, programReturn: programReturnDemand.video }),
     orientation: broadcastOrientation,
   });
 
@@ -3889,8 +3919,11 @@ export function StudioRoom() {
       sessionStartedAt: sessionRecordingStartedAt,
       localRecording: isLocalRecording,
     });
+    if (action === 'start' && localRecordingStartingRef.current) return;
     recordingActionRef.current = true;
     setProgramRecordingFinalizing(action !== 'start');
+    let programRecordingStart: AbortController | undefined;
+    let releaseProgramSource: (() => void) | undefined;
     try {
       if (action === 'stop-session') {
         // A rejoined operator has shared session state but no local program recorder.
@@ -4067,16 +4100,18 @@ export function StudioRoom() {
           addToast(err instanceof Error ? err.message : 'Failed to stop recording.', 'error');
         }
       } else {
+        programRecordingStart = prepareRecordingStart(true);
+        const { signal } = programRecordingStart;
         // Still inside the click: re-grant the remembered folder, ask for
         // persistent storage and check browser storage headroom.
         const startCheck = await recordingWorkflowRef.current.prepareStart(10_000_000 + estimateRecordingBitsPerSecond(
           buildParticipantRecordingSources({ localParticipant: myParticipant, localStream, screenStream, isScreenSharing }),
         ));
-        if (!startCheck.proceed) return;
+        if (signal.aborted || !startCheck.proceed) return;
         if (startCheck.headroom.status === 'warning') addToast(startCheck.headroom.message, 'warning');
         // Guests see the same 3-2-1 (and its cancellation) on their screens.
         send({ type: 'recording-countdown', payload: { seconds: RECORDING_COUNTDOWN_SECONDS } });
-        if (!(await runRecordingCountdown())) {
+        if (!(await runRecordingCountdown()) || signal.aborted) {
           send({ type: 'recording-countdown', payload: { seconds: 0, cancelled: true } });
           return;
         }
@@ -4085,11 +4120,14 @@ export function StudioRoom() {
           compositeStream: compositeStreamRef.current,
           acquireProgramAudio: programAudioMix.acquire,
         });
+        releaseProgramSource = programSource?.cleanup;
 
         if (programSource) {
           const recorder = useStreamingPrimaryRecording
             ? await preparePrimaryRecordingRecorder(programSource.stream, PROGRAM_VIDEO_BITS_PER_SECOND, PROGRAM_AUDIO_BITS_PER_SECOND)
-            : null;
+            : useProgramHardwareRecording
+              ? await prepareProgramHardwareRecorder(programSource.stream, PROGRAM_VIDEO_BITS_PER_SECOND, PROGRAM_AUDIO_BITS_PER_SECOND)
+              : null;
           streams.set(programSource.id, {
             stream: programSource.stream,
             name: programSource.label,
@@ -4108,7 +4146,14 @@ export function StudioRoom() {
             if (rs) streams.set(id, { stream: rs, name: participant.name, isLocal: false, kind: 'iso' });
           }
         }
-        if (streams.size === 0) return;
+        if (signal.aborted || streams.size === 0) return;
+        // A stream track exists before its canvas delivers frames. Verify the
+        // real capture before creating a take folder or inviting contributors.
+        if (programSource && !(await waitForProgramFrames(signal))) {
+          send({ type: 'recording-countdown', payload: { seconds: 0, cancelled: true } });
+          if (!signal.aborted) addToast('The program video timed out. Try recording again.', 'error');
+          return;
+        }
         const recordingSessionId = `recording-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
         const plannedProgram = [...streams.values()].map(track => ({
           participantName: 'Program', label: track.name, kind: track.kind ?? 'program', origin: 'program' as const,
@@ -4121,11 +4166,17 @@ export function StudioRoom() {
         const folderTake = startCheck.folderReady
           ? await recordingWorkflowRef.current.beginTake(recordingSessionId, myParticipant.name, [...plannedProgram, ...plannedHost])
           : null;
+        if (signal.aborted) {
+          if (folderTake) recordingWorkflowRef.current.endTake(recordingSessionId);
+          send({ type: 'recording-countdown', payload: { seconds: 0, cancelled: true } });
+          return;
+        }
         if (!folderTake && recordingWorkflowRef.current.destination.status === 'none') {
           addToast('Recording to browser storage. Choose a recording folder in Recordings to record straight to your SSD.', 'info');
         }
         const uploadProgram = !folderTake || recordingWorkflowRef.current.cloudUploadPreferred;
         const mediaHttpUrl = uploadProgram && roomId && mediaServerHealth.status !== 'unavailable' ? resolveMediaHttpUrl() : '';
+        releaseProgramSource = undefined; // The recorder now owns the source.
         const started = startRecording(streams, {
           ...(folderTake ? { storage: folderTake.program, onCaptureStarted: folderTake.noteProgramCaptureStart } : {}),
           progressiveUpload: mediaHttpUrl && roomId
@@ -4146,8 +4197,9 @@ export function StudioRoom() {
           return;
         }
         const startedAt = new Date().toISOString();
-        const privateRecovery = maySetPrivateRecovery && privateRecoveryReady && privateRecoverySelected;
-        if (privateRecovery) setPrivateRecoverySelected(false);
+        const privateRecovery = maySetPrivateRecovery && privateRecoveryReady
+          && recordingWorkflowRef.current.destination.preferences.offerGuestBackup
+          && Array.from(participants.values()).some(participant => participant.role === 'guest' && participant.status === 'on-stage');
         const localCaptureCount = myParticipant.status === 'on-stage' && (myParticipant.audioEnabled || myParticipant.videoEnabled) ? 1 : 0;
         const remoteCaptureCount = Array.from(participants.values()).filter((participant) => (
           participant.status === 'on-stage' && (participant.audioEnabled || participant.videoEnabled)
@@ -4168,50 +4220,95 @@ export function StudioRoom() {
           },
         });
       }
-    } finally { recordingActionRef.current = false; setProgramRecordingFinalizing(false); }
+    } finally {
+      releaseProgramSource?.();
+      if (programRecordingStart) finishRecordingPreparation(programRecordingStart);
+      recordingActionRef.current = false;
+      setProgramRecordingFinalizing(false);
+    }
   };
 
   // Local recording (separate on-stage tracks)
   const onStartLocalRecording = useCallback(async () => {
-    if (!myParticipant || !canControlRecording || folderSaving || localRecordingFinalizing || programRecordingFinalizing || !recordingReadiness.canStart) return;
-    const programSource = createProgramRecordingSource({
-      compositeStream: compositeStreamRef.current,
-      acquireProgramAudio: programAudioMix.acquire,
-    });
-    const sources = buildLocalRecordingSources({
-      localParticipant: myParticipant,
-      localStream,
-      participants,
-      remoteStreams,
-      remoteScreenStreams: meshRemoteScreenStreams,
-      screenStream,
-      isScreenSharing,
-      programSource,
-      createScreenPictureInPictureSource: createScreenPictureInPictureRecordingSource,
-    });
+    if (!myParticipant || !canControlRecording || folderSaving || recordingActionRef.current || localRecordingStartingRef.current
+      || localRecordingFinalizing || programRecordingFinalizing || !recordingReadiness.canStart) return;
+    localRecordingStartingRef.current = true;
+    let recordingStart: AbortController | undefined;
+    let releasePreparedSources: (() => void) | undefined;
+    let pendingTakeId: string | null = null;
+    try {
+      const programSource = createProgramRecordingSource({
+        compositeStream: compositeStreamRef.current,
+        acquireProgramAudio: programAudioMix.acquire,
+      });
+      releasePreparedSources = programSource?.cleanup;
+      recordingStart = prepareRecordingStart(Boolean(programSource));
+      const { signal } = recordingStart;
+      if (programSource && !(await waitForProgramFrames(signal))) {
+        if (!signal.aborted) addToast('The program video timed out. Try recording again.', 'error');
+        return;
+      }
+      if (signal.aborted) return;
+      const sources = buildLocalRecordingSources({
+        localParticipant: myParticipant,
+        localStream,
+        participants,
+        remoteStreams,
+        remoteScreenStreams: meshRemoteScreenStreams,
+        screenStream,
+        isScreenSharing,
+        programSource,
+        createScreenPictureInPictureSource: createScreenPictureInPictureRecordingSource,
+      });
+      releasePreparedSources = () => sources.forEach(source => source.cleanup?.());
+      if (sources.length === 0) return;
 
-    if (sources.length === 0) return;
-    const localTake = recordingWorkflowRef.current.destination.ready
-      ? await recordingWorkflowRef.current.beginTake(`local-${Date.now().toString(36)}`, myParticipant.name)
-      : null;
-    localRecordingTakeRef.current = localTake?.sessionId || null;
-    await startLocalRecording(sources, null, localTake ? { storage: localTake.forParticipant('Tracks') } : undefined);
+      const localTake = recordingWorkflowRef.current.destination.ready
+        ? await recordingWorkflowRef.current.beginTake(`local-${Date.now().toString(36)}`, myParticipant.name)
+        : null;
+      pendingTakeId = localTake?.sessionId ?? null;
+      if (signal.aborted) return;
+
+      const options = localTake ? { storage: localTake.forParticipant('Tracks') } : undefined;
+      localRecordingTakeRef.current = pendingTakeId;
+      // The recorder now owns the sources. Keep drawing while it starts.
+      programRecordingStartRef.current = null;
+      releasePreparedSources = undefined;
+      await startLocalRecording(sources, null, options);
+      pendingTakeId = null;
+    } catch (error) {
+      if (!recordingStart?.signal.aborted) {
+        addToast(error instanceof Error ? error.message : 'Could not start local recording.', 'error');
+      }
+    } finally {
+      if (pendingTakeId) {
+        recordingWorkflowRef.current.endTake(pendingTakeId);
+        if (localRecordingTakeRef.current === pendingTakeId) localRecordingTakeRef.current = null;
+      }
+      releasePreparedSources?.();
+      if (recordingStart) finishRecordingPreparation(recordingStart);
+      localRecordingStartingRef.current = false;
+    }
   }, [
-    localRecordingFinalizing,
-    folderSaving,
-    programRecordingFinalizing,
-    programAudioMix,
+    addToast,
     canControlRecording,
     createScreenPictureInPictureRecordingSource,
+    finishRecordingPreparation,
+    folderSaving,
     isScreenSharing,
+    localRecordingFinalizing,
     localStream,
+    meshRemoteScreenStreams,
     myParticipant,
     participants,
+    prepareRecordingStart,
+    programAudioMix,
+    programRecordingFinalizing,
     recordingReadiness.canStart,
     remoteStreams,
-    meshRemoteScreenStreams,
     screenStream,
     startLocalRecording,
+    waitForProgramFrames,
   ]);
 
   const onAddRecordingMarker = useCallback((seconds: number, label: string) => {
@@ -5224,6 +5321,9 @@ export function StudioRoom() {
       expiresAt,
     };
   }, [inviteUrl, send]);
+
+  const scheduledStudioAccess = roomId && room?.scheduledFor && hostSession?.hostToken && myParticipant?.role === 'host'
+    ? { id: roomId, hostToken: hostSession.hostToken, scheduledFor: room.scheduledFor } : undefined;
 
   // Stream destinations
   useEffect(() => {
@@ -6629,10 +6729,7 @@ export function StudioRoom() {
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.repeat || event.defaultPrevented) return;
       if (event.key === 'Escape') {
-        if (recordingCountdownCancelRef.current) {
-          recordingCountdownCancelRef.current();
-          return;
-        }
+        if (cancelRecordingStart()) return;
         setShowShortcutHelp(false);
         // Confirmations and other dialogs handle their own Escape first.
         if (!document.querySelector('[data-confirm-dialog]')) closeToolPanels();
@@ -6647,7 +6744,7 @@ export function StudioRoom() {
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [closeToolPanels, roleShortcuts]);
+  }, [cancelRecordingStart, closeToolPanels, roleShortcuts]);
 
   // The stage owner (the host, or the first co-host while no host is in) tells
   // guests what is on stage. Each slide or image is uploaded once as a small
@@ -7045,10 +7142,10 @@ export function StudioRoom() {
   ].join('|');
   const showCompositorDebug = import.meta.env.DEV && isLive;
   const recordingStatus = getStudioRecordingStatus({
-    mixRecording: isRecording,
+    mixRecording: isRecording && !programRecordingFinalizing,
     mixPaused: isRecordingPaused,
     mixFormattedTime: formattedTime,
-    localRecording: isLocalRecording,
+    localRecording: isLocalRecording && !localRecordingFinalizing,
     localPaused: isLocalRecordingPaused,
     localFormattedTime: localRecFormattedTime,
     sessionStartedAt: sessionRecordingStartedAt,
@@ -7738,7 +7835,7 @@ export function StudioRoom() {
             <div className="studio-recording-countdown" role="status" aria-live="assertive">
               <span className="studio-recording-countdown-number">{recordingCountdown}</span>
               <span className="studio-recording-countdown-label">Recording starts</span>
-              <button type="button" onClick={() => recordingCountdownCancelRef.current?.()}>Cancel</button>
+              <button type="button" onClick={cancelRecordingStart}>Cancel</button>
             </div>
           )}
           {recordingCountdown === null && remoteRecordingCountdown !== null && (
@@ -8321,6 +8418,7 @@ export function StudioRoom() {
           <PanelErrorBoundary label="Stream destinations">
           <Suspense fallback={<LazyPanelFallback />}>
             <StreamDestinationsPanel
+              scheduledStudio={scheduledStudioAccess}
               destinations={destinations}
               onAdd={onAddDestination}
               onUpdate={onUpdateDestination}
@@ -8538,6 +8636,7 @@ export function StudioRoom() {
             onReactChat={onReactChat}
             onToggleChatStar={onToggleChatStar}
             onToggleChatPin={onToggleChatPin}
+            scheduledStudio={scheduledStudioAccess}
             externalChatStatuses={externalChatStatuses}
             onConnectExternalChat={onConnectExternalChat}
             onDisconnectExternalChat={onDisconnectExternalChat}
@@ -8668,6 +8767,8 @@ export function StudioRoom() {
           <PanelErrorBoundary label="Recording">
           <Suspense fallback={<LazyPanelFallback />}>
             <RecordingPanel
+              reviewRoomId={roomId}
+              getReviewToken={requestLiveStreamToken}
               isRecording={isLocalRecording}
               isRecordingPaused={isLocalRecordingPaused}
               formattedTime={localRecFormattedTime}
@@ -8699,13 +8800,14 @@ export function StudioRoom() {
               onClose={() => setShowRecordingPanel(false)}
               destinationPanel={(
                 <RecordingDestinationPanel
+                  roomId={roomId || undefined}
                   status={recordingWorkflow.destination.status}
                   folderName={recordingWorkflow.destination.folderName}
                   error={recordingWorkflow.destination.error}
                   persisted={recordingWorkflow.destination.persistence?.persisted ?? null}
                   preferences={recordingWorkflow.destination.preferences}
                   cloudAvailable={recordingWorkflow.cloudAvailable}
-                  privateRecovery={privateRecoveryReady && maySetPrivateRecovery ? { selected: privateRecoverySelected, setSelected: setPrivateRecoverySelected } : undefined}
+                  privateRecoveryAvailable={privateRecoveryReady && maySetPrivateRecovery}
                   transfers={recordingWorkflow.transfers}
                   checklists={recordingWorkflow.takeChecklists}
                   checklistError={recordingWorkflow.destination.takeHistoryError}

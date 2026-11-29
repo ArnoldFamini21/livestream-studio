@@ -96,6 +96,19 @@ test('installs skip the unused onnxruntime-node CUDA download everywhere', () =>
   assert.equal(copies.length, installs.length, 'every Docker install stage has the .npmrc');
 });
 
+test('clean workspace builds compile local packages before their dependents', () => {
+  const workspaces = readJson(join(root, 'package.json')).workspaces;
+  const lock = readJson(join(root, 'package-lock.json'));
+  assert.deepEqual(lock.packages[''].workspaces, workspaces);
+  const packages = workspaces.map(name => readJson(join(root, name, 'package.json')));
+  for (const [index, pkg] of packages.entries()) {
+    for (const name of Object.keys(pkg.dependencies || {})) {
+      const dependency = packages.findIndex(workspace => workspace.name === name);
+      if (dependency >= 0) assert.ok(dependency < index, `${name} must build before ${pkg.name}`);
+    }
+  }
+});
+
 test('the Render signaling build installs only the server and shared workspaces', () => {
   const render = readFileSync(join(root, 'render.yaml'), 'utf8');
   const build = render.match(/^\s*buildCommand:\s*(.+)$/m)?.[1] || '';

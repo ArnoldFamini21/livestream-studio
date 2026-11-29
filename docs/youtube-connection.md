@@ -16,11 +16,23 @@ The feature uses the same OAuth Web client as Google Drive (`VITE_GOOGLE_CLIENT_
 2. Add the `https://www.googleapis.com/auth/youtube` scope to the OAuth consent screen. It is a sensitive scope: while the app is in testing, add the channel owner's Google account as a test user; publishing the app for wider use requires Google's verification.
 3. Keep the production website origin and any local development origin in the client's authorized JavaScript origins.
 
-No server secret is needed to create broadcasts. Access tokens stay in browser memory and are never stored in `localStorage`, URLs, or catalogs.
+No server secret is needed. Immediate broadcasts and outgoing chat messages use the browser's in-memory Google authorization. Scheduled events use the same short-lived authorization over HTTPS in a host-authenticated scheduling request. The studio saves the YouTube broadcast id with the room. It never saves the access token or the connected stream key.
+
+## Scheduled events and audience chat
+
+Under **Create a studio → Scheduling & guest access**, choose a future time and **Also schedule an unlisted YouTube broadcast**. **Schedule & Get Invite Link** saves the Studio event and guest link. Then choose a YouTube channel. Studio displays the channel name and handle (or channel ID), as reported by YouTube. Google’s Brand Account label can be different. Use **Change channel** if needed, then **Schedule on** the intended channel to create the unlisted broadcast and get its watch link. Closing Google sign-in leaves the Studio event available. On a saved studio, open **More → YouTube schedule** to change its time on both services. On show day select **Use scheduled YouTube broadcast** in Destinations to restore its key from YouTube.
+
+In **Chat → Social comments**, a host can choose **Connect scheduled YouTube chat** to open the existing broadcast’s conversation before going live. Hosts and co-hosts can send to a connected YouTube live chat. Google authorizes the posting channel. YouTube confirms delivery and the existing incoming feed displays the message. Backstage and direct messages remain private.
+
+## Finished clips
+
+Choose **Publish to YouTube** on a finished video clip. Select the channel, confirm the title and visibility, then publish. Visibility defaults to **Private**. The upload result shows YouTube’s recorded visibility and links to the video.
+
+Keep the clip open during upload. If the connection drops, **Resume upload** checks which bytes YouTube already received and retrieves the link if the upload finished. Clip publishing uses the existing YouTube permission and keeps the live show’s channel selection separate.
 
 ## Remembered destinations
 
-Destinations you add with a stream key are remembered in this browser, so they come back in the next studio. A stream key is saved only when **Remember stream key on this device** is checked for that destination. Otherwise the destination returns switched off and asks for its key. Connected YouTube broadcasts are single-use and are never remembered; create a new one for each show.
+Destinations you add with a stream key are remembered in this browser, so they come back in the next studio. A stream key is saved only when **Remember stream key on this device** is checked for that destination. Otherwise the destination returns switched off and asks for its key. Connected YouTube broadcasts are single-use. An upcoming studio can restore its own linked broadcast via its host credential.
 
 ## Verification
 

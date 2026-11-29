@@ -22,7 +22,7 @@ export async function eventually(check, { timeout = 30_000, interval = 100, mess
 }
 
 /** Run the built application with no production accounts, credentials, or external services. */
-export async function startHarness({ artifactDir = process.env.E2E_ARTIFACT_DIR || path.join(repoRoot, 'output/e2e'), apiPort = Number(process.env.E2E_API_PORT || 3001), port = Number(process.env.E2E_PORT || 5199), reuseServer = process.env.E2E_REUSE_SERVER === '1', distDir = path.join(repoRoot, 'client/dist'), loopbackMediaPort, liveTokenSecret } = {}) {
+export async function startHarness({ artifactDir = process.env.E2E_ARTIFACT_DIR || path.join(repoRoot, 'output/e2e'), apiPort = Number(process.env.E2E_API_PORT || 3001), port = Number(process.env.E2E_PORT || 5199), reuseServer = process.env.E2E_REUSE_SERVER === '1', distDir = process.env.E2E_DIST_DIR || path.join(repoRoot, 'client/dist'), loopbackMediaPort, liveTokenSecret, shareBrowserProcess = false, cameraFile, distinctCameras = false } = {}) {
   assert.ok(!reuseServer || !process.env.CI, 'CI must start isolated application servers');
   artifactDir = path.resolve(artifactDir);
   await mkdir(artifactDir, { recursive: true });
@@ -65,7 +65,9 @@ export async function startHarness({ artifactDir = process.env.E2E_ARTIFACT_DIR 
     } catch { response.writeHead(500).end('Test static server failed'); }
   });
   const close = async () => {
-    await Promise.allSettled(contexts.map(context => context.close()));
+    // Close guests first when the persistent host owns the browser process.
+    await Promise.allSettled(contexts.slice(1).map(context => context.close()));
+    await contexts[0]?.close().catch(() => {});
     if (!reuseServer) await new Promise(resolve => staticServer.close(resolve));
     if (server && !serverError && server.exitCode === null && server.signalCode === null) {
       const exited = new Promise(resolve => server.once('exit', resolve));
@@ -93,10 +95,15 @@ export async function startHarness({ artifactDir = process.env.E2E_ARTIFACT_DIR 
       const profile = path.join(scratch, `profile-${name}`);
       const downloadsPath = path.join(artifactDir, 'downloads');
       await mkdir(downloadsPath, { recursive: true });
-      const context = await chromium.launchPersistentContext(profile, {
+      const contextOptions = { viewport, permissions: ['camera', 'microphone'], acceptDownloads: true };
+      const existingBrowser = shareBrowserProcess && contexts[0]?.browser();
+      if (existingBrowser && extraArgs.length) throw new Error('Per-guest launch flags require a separate browser process.');
+      const context = existingBrowser ? await existingBrowser.newContext(contextOptions) : await chromium.launchPersistentContext(profile, {
+        ...contextOptions,
         executablePath: process.env.E2E_CHROMIUM_PATH || (process.platform === 'darwin' ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' : undefined),
-        headless: process.env.E2E_HEADED !== '1', viewport, permissions: ['camera', 'microphone'], acceptDownloads: true, downloadsPath,
-        args: ['--use-fake-device-for-media-stream=fps=30', '--use-fake-ui-for-media-stream', '--autoplay-policy=no-user-gesture-required', '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows', `--disk-cache-dir=${path.join(scratch, `cache-${name}`)}`, ...extraArgs],
+        headless: process.env.E2E_HEADED !== '1', downloadsPath,
+        args: [distinctCameras ? '--use-fake-device-for-media-stream=fps=30,device-count=3' : '--use-fake-device-for-media-stream=fps=30', ...(cameraFile ? [`--use-file-for-fake-video-capture=${cameraFile}`] : []),
+          '--use-fake-ui-for-media-stream', '--autoplay-policy=no-user-gesture-required', '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows', `--disk-cache-dir=${path.join(scratch, `cache-${name}`)}`, ...extraArgs],
       });
       contexts.push(context);
       await context.route(/^https?:\/\//, route => {
@@ -115,7 +122,20 @@ export async function startHarness({ artifactDir = process.env.E2E_ARTIFACT_DIR 
   };
 }
 
-export async function createStudio(context, { url = 'http://localhost:5199', name = 'Browser qualification', hostName = 'Test Host', privateWatch = false } = {}) {
+async function selectPrejoinCamera(page, cameraLabel) {
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Camera & audio', exact: true });
+  const picker = dialog.getByLabel('Camera', { exact: true });
+  const [selectedId] = await picker.selectOption({ label: cameraLabel });
+  await page.waitForFunction(({ cameraLabel, selectedId }) => {
+    const preview = document.querySelector('.entry-preview video')?.srcObject;
+    const camera = preview?.getVideoTracks()[0];
+    return camera?.readyState === 'live' && camera.label === cameraLabel && camera.getSettings().deviceId === selectedId;
+  }, { cameraLabel, selectedId }, { polling: 100 });
+  await dialog.getByRole('button', { name: 'Done', exact: true }).click();
+}
+
+export async function createStudio(context, { url = 'http://localhost:5199', name = 'Browser qualification', hostName = 'Test Host', privateWatch = false, cameraLabel } = {}) {
   const page = await context.newPage();
   await page.goto(url);
   await page.getByRole('button', { name: 'Create studio', exact: true }).click();
@@ -131,17 +151,19 @@ export async function createStudio(context, { url = 'http://localhost:5199', nam
   assert.equal(response.status(), 201);
   const room = await response.json();
   await page.waitForURL(target => target.pathname === `/join/${encodeURIComponent(room.id)}`);
+  if (cameraLabel) await selectPrejoinCamera(page, cameraLabel);
   await page.getByRole('button', { name: 'Enter studio', exact: true }).and(page.locator('.entry-submit')).click();
   await page.getByRole('button', { name: 'Start recording', exact: true }).waitFor();
   return { page, studioId: room.id, room };
 }
 
-export async function joinStudio(context, { url = 'http://localhost:5199', studioId, name = 'Test Guest', token } = {}) {
+export async function joinStudio(context, { url = 'http://localhost:5199', studioId, name = 'Test Guest', token, prejoinTimeout, cameraLabel } = {}) {
   const page = await context.newPage();
   const joinUrl = new URL(`/join/${studioId}`, url);
   if (token) joinUrl.hash = `guestInvite=${encodeURIComponent(token)}`;
   await page.goto(joinUrl.href);
-  await page.locator('#join-name').fill(name);
+  await page.locator('#join-name').fill(name, { timeout: prejoinTimeout });
+  if (cameraLabel) await selectPrejoinCamera(page, cameraLabel);
   await page.getByRole('button', { name: 'Join Studio', exact: true }).click();
   await page.getByRole('button', { name: 'Leave studio', exact: true }).waitFor();
   return page;

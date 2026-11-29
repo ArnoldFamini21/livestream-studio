@@ -5,6 +5,8 @@ import QRCode from 'qrcode';
 import { GoogleDriveStorage } from './GoogleDriveStorage.tsx';
 import { StudioIcon } from './StudioIcon.tsx';
 import { WorkspaceDialog } from './WorkspaceDialog.tsx';
+import { YouTubeSchedule } from './YouTubeSchedule.tsx';
+import { isYouTubeConnectionConfigured } from '../utils/youtubeLiveBroadcast.ts';
 import { PremiereSetup } from './PremiereSetup.tsx';
 import '../styles/workspace.css';
 import { buildStudioCalendarInvite, type AccountUser, type BrandKitCatalogEntry, type RecordingCatalogEntry, type RoomRegistrantListResponse, type WorkspaceStudioCatalogEntry, type WorkspaceTeamCatalogMember } from '@studio/shared';
@@ -304,6 +306,8 @@ export function HomePage() {
   const [roomName, setRoomName] = useState('');
   const [hostName, setHostName] = useState('');
   const [scheduledFor, setScheduledFor] = useState('');
+  const [alsoYouTube, setAlsoYouTube] = useState(false);
+  const [youtubeEvent, setYouTubeEvent] = useState<SavedScheduledStudio | null>(null);
   const [roomPassword, setRoomPassword] = useState('');
   const [registrationEnabled, setRegistrationEnabled] = useState(false);
   const [privateWatch, setPrivateWatch] = useState(false);
@@ -378,6 +382,8 @@ export function HomePage() {
   const [registrantsDownloadingId, setRegistrantsDownloadingId] = useState<string | null>(null);
 
   const createRoom = async () => {
+    if (loading || schedulingLoading) return;
+    if (alsoYouTube && scheduledFor) return scheduleRoom();
     if (!roomName.trim() || !hostName.trim()) return;
     setLoading(true);
     setError(null);
@@ -428,6 +434,7 @@ export function HomePage() {
   };
 
   const scheduleRoom = async () => {
+    if (loading || schedulingLoading) return;
     if (!roomName.trim() || !hostName.trim()) return;
     setSchedulingLoading(true);
     setError(null);
@@ -1074,8 +1081,8 @@ export function HomePage() {
     try {
       await recordingLibrary.deleteSession(session.id);
       setDashboardNotice('Recording deleted.');
-    } catch {
-      setDashboardError('Could not delete that recording.');
+    } catch (error) {
+      setDashboardError(error instanceof Error ? error.message : 'Could not delete that recording.');
     }
   };
 
@@ -1470,8 +1477,18 @@ export function HomePage() {
     setHostName('');
     setScheduledFor('');
     setRoomPassword('');
+    setAlsoYouTube(false);
     setRegistrationEnabled(false);
     setPrivateWatch(false);
+  };
+
+  const saveEventTime = (room: SavedScheduledStudio, scheduledFor: string) => {
+    const updated = { ...room, scheduledFor };
+    const next = upsertSavedScheduledStudio(updated);
+    setSavedScheduledRooms(next);
+    void syncWorkspaceStudiosToSavedStudios(next, next);
+    if (scheduledRoom?.id === room.id) setScheduledRoom(updated);
+    if (youtubeEvent?.id === room.id) setYouTubeEvent(updated);
   };
 
   const minScheduleDateTime = toDateTimeLocalValue(new Date(Date.now() + 60_000));
@@ -1569,6 +1586,8 @@ export function HomePage() {
                             <button className="ws-savedRoomAction" style={styles.savedRoomAction} onClick={() => copySavedInviteLink(room)}>
                               {savedRoomCopiedId === room.id ? 'Guest link copied' : 'Copy guest link'}
                             </button>
+                            {room.hostToken && Date.parse(room.scheduledFor || '') > Date.now() && isYouTubeConnectionConfigured() &&
+                              <button className="ws-savedRoomAction" style={styles.savedRoomAction} onClick={() => setYouTubeEvent(room)}>YouTube schedule</button>}
                             {room.hostToken && room.registrationEnabled && Date.parse(room.scheduledFor || '') > Date.now() && (
                               <button className="ws-savedRoomAction" style={styles.savedRoomAction} onClick={() => setPremiereRoom(room)}>
                                 Set up premiere
@@ -1997,10 +2016,13 @@ export function HomePage() {
                   id="schedule-time" type="datetime-local"
                   value={scheduledFor}
                   min={minScheduleDateTime}
-                  onChange={(e) => setScheduledFor(e.target.value)}
+                  onInput={(e) => setScheduledFor(e.currentTarget.value)}
                 />
               </div>
 
+              {scheduledFor && isYouTubeConnectionConfigured() && <label className="ws-field">
+                <span><input type="checkbox" checked={alsoYouTube} onChange={event => setAlsoYouTube(event.target.checked)} /> Also schedule an unlisted YouTube broadcast</span>
+              </label>}
               <div className="ws-field" style={styles.field}>
                 <label className="ws-label" style={styles.label} htmlFor="guest-password">Guest password (optional)</label>
                 <input
@@ -2133,6 +2155,9 @@ export function HomePage() {
                 })}
               </p>
             )}
+            {alsoYouTube && scheduledRoom.scheduledFor && scheduledRoom.hostToken && <YouTubeSchedule
+              studio={{ id: scheduledRoom.id, hostToken: scheduledRoom.hostToken, scheduledFor: scheduledRoom.scheduledFor }}
+              onSaved={time => saveEventTime(scheduledRoom, time)} />}
             {scheduledRoom.passwordProtected && (
               <p className="ws-modalSchedule" style={styles.modalSchedule}>Password protected. Share the password with guests separately.</p>
             )}
@@ -2222,6 +2247,9 @@ export function HomePage() {
           </div>
         </WorkspaceDialog>
       )}
+      {youtubeEvent?.hostToken && youtubeEvent.scheduledFor && <WorkspaceDialog title="YouTube schedule" onClose={() => setYouTubeEvent(null)}>
+        <YouTubeSchedule key={youtubeEvent.id} studio={{ id: youtubeEvent.id, hostToken: youtubeEvent.hostToken, scheduledFor: youtubeEvent.scheduledFor }} onSaved={time => saveEventTime(youtubeEvent, time)} />
+      </WorkspaceDialog>}
       {premiereRoom?.hostToken && <WorkspaceDialog title="Set up premiere" onClose={() => setPremiereRoom(null)}>
         <PremiereSetup key={premiereRoom.id} roomId={premiereRoom.id} hostToken={premiereRoom.hostToken} inviteBase={INVITE_BASE_URL} copy={writeClipboardText} />
       </WorkspaceDialog>}

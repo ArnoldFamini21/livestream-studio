@@ -31,6 +31,8 @@ export interface RenderOutputFile {
   writable: WritableStream<PositionedWriteChunk> | null;
   /** After a successful render: where it went and, for browser storage or memory, the file to download. */
   complete(buffer?: ArrayBuffer | null): Promise<{ savedTo: string; download?: Blob }>;
+  /** Get a File snapshot of the completed disk-backed export. */
+  getFile?: () => Promise<File>;
   /** After a failed or cancelled render: removes the partial file. */
   discard(): Promise<void>;
 }
@@ -93,6 +95,7 @@ function directoryOutput(
       const writable = await handle.createWritable({ keepExistingData: false });
       return {
         writable,
+        getFile: () => handle.getFile(),
         async complete() {
           if (!downloadAfter) return { savedTo: `${label}/${name}` };
           const file = await handle.getFile();

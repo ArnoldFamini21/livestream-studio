@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { BroadcastOrientation, StreamDestination } from '@studio/shared';
 import type { SessionHealthSummary } from '../hooks/useSessionHealth.ts';
 import type { RtmpRelayReadiness, RtmpRelayStats } from '../hooks/useRtmpRelay.ts';
@@ -31,7 +31,9 @@ import { getRelayRecorderFormat } from '../utils/relayEncoding.ts';
 import { RELAY_NOT_SENDING_HEALTH } from '../utils/relayMediaNotices.ts';
 import { RELAY_BACKLOG_WARNING_SECONDS, formatRelayBacklog } from '../utils/rtmpRelayBackpressure.ts';
 import { buildLivePreflightChecklist, type LivePreflightStatus } from '../utils/livePreflight.ts';
-import { isYouTubeConnectionConfigured, type YouTubeConnectedBroadcast } from '../utils/youtubeLiveBroadcast.ts';
+import { loadStudioYouTubeSchedule, saveStudioYouTubeSchedule, type ScheduledStudioAccess } from '../utils/studioYouTubeSchedule.ts';
+import { authorizeYouTube, prepareYouTubeConnection, reconnectYouTubeBroadcast, isYouTubeConnectionConfigured, type StudioYouTubeSchedule, type YouTubeConnectedBroadcast } from '../utils/youtubeLiveBroadcast.ts';
+import { ConfirmYouTubeChannel } from './ConfirmYouTubeChannel.tsx';
 import { YouTubeConnectForm } from './YouTubeConnectForm.tsx';
 import { DestinationHealthList } from './DestinationHealthList.tsx';
 import { DualOutputControls, type DualOutputControlsProps } from './DualOutputControls.tsx';
@@ -86,6 +88,7 @@ interface StreamDestinationsProps {
   onClose: () => void;
   /** Suggested title for broadcasts created through a connected account. */
   defaultBroadcastTitle?: string;
+  scheduledStudio?: ScheduledStudioAccess;
   onYouTubeBroadcastCreated?: (broadcast: YouTubeConnectedBroadcast) => void;
 }
 
@@ -128,6 +131,7 @@ export function StreamDestinations({
   testStreamSlot,
   onClose,
   defaultBroadcastTitle = 'Live stream',
+  scheduledStudio,
   onYouTubeBroadcastCreated,
 }: StreamDestinationsProps) {
   const settingsLocked = isLive || isStarting;
@@ -171,6 +175,47 @@ export function StreamDestinations({
     setFormError(null);
     setRememberStreamKey(false);
     setYouTubeMode(youTubeConnectAvailable ? 'connect' : 'key');
+  };
+
+  const [linkedSchedule, setLinkedSchedule] = useState<StudioYouTubeSchedule>();
+  const [scheduleError, setScheduleError] = useState('');
+  const [scheduleRetry, setScheduleRetry] = useState(0);
+  const [connectingSchedule, setConnectingSchedule] = useState(false);
+  const schedulePending = useRef(false);
+  const scheduleId = scheduledStudio?.id;
+  const scheduleHost = scheduledStudio?.hostToken;
+  const startTime = scheduledStudio?.scheduledFor;
+  useEffect(() => {
+    setLinkedSchedule(undefined);
+    setScheduleError('');
+    if (!youTubeConnectAvailable || !scheduleId || !scheduleHost || !startTime) return;
+    const controller = new AbortController();
+    void prepareYouTubeConnection().catch(() => {});
+    void loadStudioYouTubeSchedule({ id: scheduleId, hostToken: scheduleHost, scheduledFor: startTime }, controller.signal).then(entry => {
+      if (!controller.signal.aborted) setLinkedSchedule(entry);
+    }).catch(err => { if (!controller.signal.aborted) setScheduleError(err.message); });
+    return () => controller.abort();
+  }, [scheduleId, scheduleHost, startTime, youTubeConnectAvailable, scheduleRetry]);
+  const scheduledAttached = !!linkedSchedule?.broadcastId && destinations.some(dest => dest.connection?.broadcastId === linkedSchedule.broadcastId);
+  const useScheduledConnection = !!scheduledStudio && !scheduledAttached && (!linkedSchedule || !!linkedSchedule.broadcastId || Date.parse(linkedSchedule.scheduledFor || '') > Date.now());
+
+  const connectSchedule = async (confirmed?: { token: string; channelId: string }) => {
+    if (!scheduledStudio || !linkedSchedule?.scheduledFor || schedulePending.current || settingsLocked) return;
+    schedulePending.current = true;
+    setConnectingSchedule(true);
+    setScheduleError('');
+    try {
+      if (!linkedSchedule.broadcastId && !confirmed) return;
+      const token = confirmed?.token || await authorizeYouTube(scheduleError ? 'select_account' : undefined);
+      const entry = linkedSchedule.broadcastId ? linkedSchedule : await saveStudioYouTubeSchedule(
+        { ...scheduledStudio, scheduledFor: linkedSchedule.scheduledFor }, linkedSchedule.scheduledFor, 'unlisted', token, confirmed?.channelId
+      );
+      setLinkedSchedule(entry);
+      if (!entry.broadcastId) throw new Error('The YouTube watch link is missing. Reload the schedule.');
+      const broadcast = await reconnectYouTubeBroadcast(entry.broadcastId, token);
+      addConnectedYouTubeBroadcast(broadcast);
+    } catch (err) { setScheduleError(err instanceof Error ? err.message : 'YouTube could not connect the broadcast.'); }
+    finally { schedulePending.current = false; setConnectingSchedule(false); }
   };
 
   const addConnectedYouTubeBroadcast = (broadcast: YouTubeConnectedBroadcast) => {
@@ -551,6 +596,13 @@ export function StreamDestinations({
 
         {dualOutput && <DualOutputControls {...dualOutput} isLive={isLive} isStarting={isStarting} />}
 
+        {linkedSchedule?.broadcastId && !scheduledAttached && !showForm && <div>
+          <button type="button" className="btn-secondary" disabled={settingsLocked || connectingSchedule} onClick={() => void connectSchedule()}>
+            {connectingSchedule ? 'Connecting…' : 'Use scheduled YouTube broadcast'}
+          </button>
+          {scheduleError && <p role="alert">{scheduleError}</p>}
+        </div>}
+
         {/* Destinations list */}
         {destinations.map((dest) => {
           const platformInfo = getStreamPlatformGuide(dest.platform);
@@ -677,7 +729,14 @@ export function StreamDestinations({
             </div>
 
             {platform === 'youtube' && youTubeMode === 'connect' && !editingDestinationId ? (
-              <YouTubeConnectForm
+              useScheduledConnection ? <div>
+                {linkedSchedule && (linkedSchedule.broadcastId ? <button type="button" className="btn-primary" disabled={settingsLocked || connectingSchedule}
+                  onClick={() => void connectSchedule()}>{connectingSchedule ? 'Connecting…' : 'Use scheduled YouTube broadcast'}</button>
+                  : <ConfirmYouTubeChannel disabled={settingsLocked || connectingSchedule} onConfirm={(token, channel) => connectSchedule({ token, channelId: channel.id })} />)}
+                {!linkedSchedule && !scheduleError && <p role="status">Checking YouTube schedule…</p>}
+                {scheduleError && <p role="alert">{scheduleError} <button type="button" onClick={() => setScheduleRetry(value => value + 1)}>Reload schedule</button></p>}
+                <button type="button" className="btn-ghost" onClick={() => setYouTubeMode('key')}>Use a stream key instead</button>
+              </div> : <YouTubeConnectForm
                 defaultTitle={defaultBroadcastTitle}
                 disabled={settingsLocked}
                 onCreated={addConnectedYouTubeBroadcast}

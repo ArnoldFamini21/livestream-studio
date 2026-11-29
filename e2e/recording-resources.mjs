@@ -5,6 +5,9 @@ export function observeCaptureResources() {
     longTasks: { count: 0, totalMs: 0, longest: [] },
     programCanvases: [],
     cameraFrames: { intervalMs: 1000, maxSamples: 1300, busyPolls: 0, samples: [] },
+    // Browser counters of each recorded input track: frames the source produced,
+    // delivered to sinks and discarded before delivery (video), and audio frames.
+    trackStats: { intervalMs: 1000, maxSamples: 6000, samples: [] },
     writes: { count: 0, pending: 0, peakPending: 0, pendingBytes: 0, peakPendingBytes: 0, longestWriteMs: 0, longestCloseMs: 0, longest: [] },
   };
   if (window.PerformanceObserver?.supportedEntryTypes.includes("longtask")) {
@@ -25,6 +28,29 @@ export function observeCaptureResources() {
   // Sample only the live 720p ISO input and use at most one stats request
   // per seat per interval. The track id excludes the separate program canvas.
   const camera = state.cameraFrames;
+  const NativeProcessor = window.MediaStreamTrackProcessor;
+  const processors = new WeakMap();
+  camera.processorCounterSupport = {
+    totalFrames: Boolean(NativeProcessor && "totalFrames" in NativeProcessor.prototype),
+    discardedFrames: Boolean(NativeProcessor && "discardedFrames" in NativeProcessor.prototype),
+  };
+  if (camera.processorCounterSupport.totalFrames || camera.processorCounterSupport.discardedFrames) {
+    let nextId = 0;
+    // Observe processors the product opens. Reading their native counters
+    // neither attaches another sink nor consumes a frame from the reader.
+    window.MediaStreamTrackProcessor = new Proxy(NativeProcessor, {
+      construct(target, args, newTarget) {
+        const processor = Reflect.construct(target, args, newTarget);
+        const track = args[0]?.track;
+        if (track?.kind === "video") {
+          const entries = processors.get(track) ?? [];
+          entries.push({ id: ++nextId, processor, requestedBufferSize: args[0].maxBufferSize });
+          processors.set(track, entries);
+        }
+        return processor;
+      },
+    });
+  }
   const isCameraInput = track => track.kind === "video" && track.width === 1280 && track.height === 720;
   let reading = false;
   setInterval(async () => {
@@ -36,8 +62,19 @@ export function observeCaptureResources() {
       camera.busyPolls++;
       return;
     }
-    const trackId = recorder.settings.find(isCameraInput).trackId;
-    const sample = { requestedAtMs: performance.now(), recorderId: recorder.id, trackId, status: "no-sender" };
+    const recordedTrackId = recorder.settings.find(isCameraInput).trackId;
+    const trackId = recorder.cameraSource?.trackId ?? recordedTrackId;
+    const sample = { requestedAtMs: performance.now(), recorderId: recorder.id, trackId, recordedTrackId, status: "no-sender" };
+    const cameraTrack = soak.recorderTracks?.find(entry => entry.recorderId === recorder.id && entry.track.id === trackId)?.track;
+    sample.processors = (processors.get(cameraTrack) ?? []).map(({ id, processor, requestedBufferSize }) => {
+      const counts = { id, requestedBufferSize };
+      try {
+        const { totalFrames, discardedFrames } = processor;
+        if (Number.isFinite(totalFrames)) counts.totalFrames = totalFrames;
+        if (Number.isFinite(discardedFrames)) counts.discardedFrames = discardedFrames;
+      } catch { counts.unavailable = true; }
+      return counts;
+    });
     reading = true;
     try {
       for (const [peer, peerId] of soak.peers) {
@@ -70,6 +107,26 @@ export function observeCaptureResources() {
       reading = false;
     }
   }, camera.intervalMs);
+
+  const trackStats = state.trackStats;
+  setInterval(() => {
+    const soak = window.__soak;
+    if (!soak?.recorderTracks) return;
+    const sampled = new Set();
+    for (const { recorderId, track } of soak.recorderTracks) {
+      const row = soak.recorders[recorderId];
+      if (!row || row.started === null || row.stopped !== null || track.readyState !== "live" || sampled.has(track.id)) continue;
+      if (trackStats.samples.length >= trackStats.maxSamples) return;
+      sampled.add(track.id);
+      let stats = null;
+      try { stats = track.stats; } catch { /* Not exposed for this track type. */ }
+      if (!stats) continue;
+      const at = Math.round(performance.now());
+      trackStats.samples.push(track.kind === "video"
+        ? { at, id: track.id, kind: "video", total: stats.totalFrames, delivered: stats.deliveredFrames, discarded: stats.discardedFrames }
+        : { at, id: track.id, kind: "audio", totalMs: stats.totalFramesDuration, deliveredMs: stats.deliveredFramesDuration, latencyMs: Math.round(stats.latency * 1000) });
+    }
+  }, trackStats.intervalMs);
 
   const canvases = new WeakMap();
   const canvas = window.HTMLCanvasElement.prototype;

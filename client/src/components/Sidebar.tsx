@@ -3,6 +3,7 @@ import type { ChatOverlayPanelProps } from './ChatOverlayControls.tsx';
 import type { ViewerChatPanelProps } from './ViewerChatControls.tsx';
 import { PeoplePanel } from './PeoplePanel.tsx';
 import type { ScreenShareVolumeProps } from './ScreenShareVolume.tsx';
+import type { ScheduledStudioAccess } from '../utils/studioYouTubeSchedule.ts';
 import { StudioChat } from './StudioChat.tsx';
 import '../styles/overlay-panel.css';
 import '../styles/media-library.css';
@@ -179,6 +180,7 @@ interface SidebarProps {
   onReactChat: (messageId: string, reaction: ChatReactionType) => void;
   onToggleChatStar: (messageId: string, starred: boolean) => void;
   onToggleChatPin: (messageId: string, pinned: boolean) => void;
+  scheduledStudio?: ScheduledStudioAccess;
   externalChatStatuses: Partial<Record<ExternalChatPlatform, ExternalChatStatusPayload>>;
   onConnectExternalChat: (platform: ExternalChatPlatform, liveChatId: string) => void;
   onDisconnectExternalChat: (platform: ExternalChatPlatform) => void;
@@ -428,6 +430,7 @@ export function Sidebar(props: SidebarProps) {
               onReact={props.onReactChat}
               onToggleStar={props.onToggleChatStar}
               onTogglePin={props.onToggleChatPin}
+              scheduledStudio={props.scheduledStudio}
               externalChatStatuses={props.externalChatStatuses}
               onConnectExternalChat={props.onConnectExternalChat}
               onDisconnectExternalChat={props.onDisconnectExternalChat}

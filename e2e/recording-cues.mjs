@@ -5,6 +5,31 @@ import { pathToFileURL } from 'node:url';
 const ffmpeg = promisify(execFile);
 const MAX_OFFSET_MS = 40;
 
+export function recordingCuePlan(checkControls, requestedSpan) {
+  const fps = 30000 / 1001;
+  const wide = requestedSpan !== undefined;
+  const span = Number(requestedSpan);
+  if (wide && (!Number.isInteger(span) || span < 120 || span > 240)) {
+    throw new Error('CUE_SPAN_SECONDS must be a whole number from 120 through 240.');
+  }
+  const count = wide ? 7 : checkControls ? 5 : 3;
+  const indexes = Array.from({ length: count }, (_, index) => index);
+  return {
+    wide, fps,
+    frames: indexes.map(i => wide ? Math.round(span * fps * i / (count - 1)) : i * 90),
+    visible: indexes.filter(i => !checkControls || i !== 3),
+    audible: indexes.filter(i => !checkControls || (i !== 1 && i !== 3)),
+  };
+}
+
+export function cueSourceOnTime(source, plan) {
+  const oneFrameMs = 1000 / plan.fps;
+  if (!source.delivered.every(cue => Math.abs(cue.lateMs) < oneFrameMs)) return false;
+  if (!plan.wide) return true;
+  return [source.delivered, source.deliveredAudio].every(lane => lane.length === plan.frames.length
+    && lane.every(cue => Math.abs(cue.writtenLateMs) < oneFrameMs));
+}
+
 function finiteNumbers(matches) {
   return Array.from(matches, match => Number(match[1]));
 }
@@ -75,7 +100,7 @@ async function readPulseOutput(file) {
   return readPulseCues(stderr, end);
 }
 
-export async function analyzeRecordingCues(file, expectedCount, lumaThreshold = 150) {
+export async function readRecordingCues(file, lumaThreshold = 150) {
   if (!Number.isFinite(lumaThreshold) || lumaThreshold < 0 || lumaThreshold > 255) {
     throw new Error('The luma threshold must be between 0 and 255.');
   }
@@ -86,6 +111,11 @@ export async function analyzeRecordingCues(file, expectedCount, lumaThreshold = 
   ], { maxBuffer: 12 * 1024 * 1024 });
   const flashes = readFlashCues(stdout, lumaThreshold);
   const pulses = await readPulseOutput(file);
+  return { flashes, pulses };
+}
+
+export async function analyzeRecordingCues(file, expectedCount, lumaThreshold = 150) {
+  const { flashes, pulses } = await readRecordingCues(file, lumaThreshold);
   return inspectCueAgreement(flashes, pulses, expectedCount);
 }
 

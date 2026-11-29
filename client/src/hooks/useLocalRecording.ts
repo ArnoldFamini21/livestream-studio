@@ -5,6 +5,7 @@ import {
   type RecordingTrackStore,
   type RecordingTrackStoreFactory,
 } from '../utils/recordingTrackStore.ts';
+import { RECORDING_INTERRUPTED_MESSAGE } from '../utils/studioRecordingStatus.ts';
 import { getStreamRecordingVideoBitsPerSecond } from '../utils/recordingBitrate.ts';
 import {
   createCaptureTimeline,
@@ -18,6 +19,7 @@ import type { TransferSourceTrack } from '../utils/recordingTransferSession.ts';
 import {
   createRecordingCaptureMetadata,
   finalizeRecordingCaptureMetadata,
+  getStreamingCaptureEncoder,
   type RecordingCaptureEncoderMetadata,
   type RecordingCaptureMetadata,
 } from '../utils/recordingCaptureMetadata.ts';
@@ -42,8 +44,9 @@ import {
   type ProgressiveUploadState,
   type ProgressiveUploadTrackCompletion,
 } from '../utils/progressiveRecordingUpload.ts';
+import { preparePacedCameraInput, preparePacedCameraRecorder } from '../utils/pacedCameraRecording.ts';
 import { reportClientError } from '../utils/clientErrorReporter.ts';
-import { preparePrimaryRecordingRecorder, type PrimaryRecordingRecorder } from '../utils/primaryRecordingRecorder.ts';
+import { prepareProgramHardwareRecorder, preparePrimaryRecordingRecorder, stopPrimaryRecording, useFlushableOpusRecording, usePacedCameraRecording, useProgramHardwareRecording, type PrimaryRecordingRecorder } from '../utils/primaryRecordingRecorder.ts';
 
 /** Audio rate beside a camera or screen track in a local recording. */
 const LOCAL_RECORDING_AUDIO_BITS_PER_SECOND = 256_000;
@@ -120,7 +123,8 @@ interface TrackRecorder {
   baseLabel: string;
   segmentIndex: number;
   /** The live input tracks this recorder captures, to detect device changes. */
-  inputTrackIds: string[];
+  inputTracks: MediaStreamTrack[];
+  captureEndedAt?: number;
   wav?: PcmWavRecorder;
   detachEnded?: () => void;
   finished: Promise<Blob>;
@@ -164,7 +168,7 @@ export function useLocalRecording(roomName = 'Studio') {
   const recordersRef = useRef<TrackRecorder[]>([]);
   const startOptionsRef = useRef<StartLocalRecordingOptions | undefined>(undefined);
   /** Segments that ended mid-take (device changes); returned with the take. */
-  const retiredRef = useRef<Array<{ recorder: TrackRecorder; result: StoppedTrackRecorderResult }>>([]);
+  const retiredRef = useRef<Array<{ recorder: TrackRecorder; result: Promise<StoppedTrackRecorderResult> }>>([]);
   const segmentCountsRef = useRef(new Map<string, number>());
   const updatingRef = useRef(false);
   const transferTracksRef = useRef(new Map<string, TransferSourceTrack & { store: RecordingTrackStore }>());
@@ -187,7 +191,7 @@ export function useLocalRecording(roomName = 'Studio') {
 
   const getElapsedSeconds = useCallback(() => {
     if (!startTimeRef.current) return 0;
-    const endTime = pausedAtRef.current || Date.now();
+    const endTime = pausedAtRef.current ?? timelineNow();
     return Math.max(0, Math.floor((endTime - startTimeRef.current - accumulatedPausedMsRef.current) / 1000));
   }, []);
 
@@ -208,11 +212,13 @@ export function useLocalRecording(roomName = 'Studio') {
   };
 
   const getEncoderMetadataForSource = (
-    stream: MediaStream,
-    mimeType: string,
+    recorder: PrimaryRecordingRecorder,
     bitsPerSecond: number,
     webCodecsSidecarActive = false
   ): RecordingCaptureEncoderMetadata => {
+    const streamingEncoder = getStreamingCaptureEncoder(recorder);
+    if (streamingEncoder) return streamingEncoder;
+    const { stream, mimeType } = recorder;
     const hasVideo = stream.getVideoTracks().some((track) => track.readyState === 'live');
     const normalizedMimeType = mimeType.toLowerCase();
     const container = normalizedMimeType.includes('ogg')
@@ -323,8 +329,7 @@ export function useLocalRecording(roomName = 'Studio') {
       trackRecorder.capture = {
         ...trackRecorder.capture,
         encoder: getEncoderMetadataForSource(
-          new MediaStream(trackRecorder.recorder.stream.getTracks()),
-          trackRecorder.recorder.mimeType,
+          trackRecorder.recorder,
           trackRecorder.capture.requestedBitsPerSecond || 0,
           true
         ),
@@ -409,9 +414,20 @@ export function useLocalRecording(roomName = 'Studio') {
     const bitsPerSecond = getBitsPerSecondForSource({ ...source, stream });
     let mimeType = '';
     const startOptions = startOptionsRef.current;
-    const streamingRecorder = startOptions?.useStreamingEncoder && source.kind === 'iso'
-      ? await preparePrimaryRecordingRecorder(stream, bitsPerSecond, LOCAL_RECORDING_AUDIO_BITS_PER_SECOND)
+    const streamCamera = startOptions?.useStreamingEncoder && source.kind === 'iso' && source.format !== 'wav';
+    const streamingRecorder = streamCamera && !useFlushableOpusRecording
+      ? await preparePrimaryRecordingRecorder(stream, bitsPerSecond, LOCAL_RECORDING_AUDIO_BITS_PER_SECOND, true)
       : null;
+    let paced: { recorder: PrimaryRecordingRecorder; cleanup(): void } | null = null;
+    if (streamCamera && useFlushableOpusRecording) {
+      paced = await preparePacedCameraInput(stream, input =>
+        preparePrimaryRecordingRecorder(input, bitsPerSecond, LOCAL_RECORDING_AUDIO_BITS_PER_SECOND, true), 'streaming');
+    } else if (usePacedCameraRecording && source.kind === 'iso' && source.format !== 'wav') {
+      paced = await preparePacedCameraRecorder(stream, bitsPerSecond, LOCAL_RECORDING_AUDIO_BITS_PER_SECOND);
+    }
+    const preparedRecorder = source.kind === 'program' && source.format !== 'wav' && useProgramHardwareRecording
+      ? await prepareProgramHardwareRecorder(stream, bitsPerSecond, LOCAL_RECORDING_AUDIO_BITS_PER_SECOND)
+      : paced?.recorder ?? streamingRecorder;
     if (source.format === 'wav') {
       // Lossless mic: prefer an unprocessed capture of the same microphone.
       const raw = await openRawMicrophone(source.rawDeviceId);
@@ -423,8 +439,8 @@ export function useLocalRecording(roomName = 'Studio') {
       // PcmWavRecorder implements the MediaRecorder surface used below.
       recorder = wav as unknown as MediaRecorder;
       mimeType = wav.mimeType;
-    } else if (streamingRecorder) {
-      recorder = streamingRecorder;
+    } else if (preparedRecorder) {
+      recorder = preparedRecorder;
       mimeType = recorder.mimeType;
     } else {
       mimeType = getMimeTypeForSource({ ...source, stream });
@@ -455,6 +471,7 @@ export function useLocalRecording(roomName = 'Studio') {
     let rejectFinished!: (error: unknown) => void;
     const finished = new Promise<Blob>((resolve, reject) => { resolveFinished = resolve; rejectFinished = reject; });
     recorder.onstop = () => {
+      trackRecorder.captureEndedAt ??= timelineNow();
       const header = wav ? new Blob([wav.headerBytes() as BlobPart], { type: wav.mimeType }) : undefined;
       void chunkStore.finish(recorder.mimeType, header ? { header } : undefined).then(resolveFinished, rejectFinished);
     };
@@ -479,11 +496,7 @@ export function useLocalRecording(roomName = 'Studio') {
       startedAt: new Date().toISOString(),
       encoder: wav
         ? { pipeline: 'media-recorder', container: 'browser', codec: `pcm_s${wav.format.bitsPerSample}le`, fallbackReason: 'Lossless 48 kHz PCM captured with an AudioWorklet.' }
-        : streamingRecorder
-          ? streamingRecorder.mimeType.startsWith('video/mp4')
-            ? { pipeline: 'webcodecs', container: 'mp4', codec: 'h264' }
-            : { pipeline: 'webcodecs', container: 'webm', codec: 'vp9' }
-          : getEncoderMetadataForSource(stream, mimeType, bitsPerSecond),
+        : getEncoderMetadataForSource(recorder, bitsPerSecond),
     });
 
     recorder.ondataavailable = (event) => chunkStore.append(event.data);
@@ -491,16 +504,16 @@ export function useLocalRecording(roomName = 'Studio') {
     recorder.onerror = (e) => {
       console.error(`Recording error for ${source.label}:`, e);
       reportClientError('recording', `A local recording track (${source.kind}) was interrupted.`);
-      setStorageWarning('A recording track was interrupted. Stop and save the available footage.');
+      setStorageWarning(RECORDING_INTERRUPTED_MESSAGE);
     };
 
-    return {
+    const trackRecorder: TrackRecorder = {
       id: recorderId,
       sourceId: source.id,
       label,
       baseLabel: source.label,
       segmentIndex,
-      inputTrackIds: inputTracks.map((track) => track.id),
+      inputTracks,
       kind: source.kind,
       recorder,
       chunkStore,
@@ -512,8 +525,9 @@ export function useLocalRecording(roomName = 'Studio') {
       webCodecsSidecar: wav ? undefined : webCodecsSidecar,
       wav,
       detachEnded,
-      cleanup: () => { detachEnded(); rawCleanup?.(); source.cleanup?.(); },
+      cleanup: () => { detachEnded(); paced?.cleanup(); rawCleanup?.(); source.cleanup?.(); },
     };
+    return trackRecorder;
   };
 
   const bumpTransfer = () => setTransferVersion((version) => version + 1);
@@ -553,8 +567,8 @@ export function useLocalRecording(roomName = 'Studio') {
 
   /** Start a recorder now (also used for segments added mid-take). */
   const startTrackRecorder = (trackRecorder: TrackRecorder, paused: boolean) => {
-    const trackStartedAt = new Date().toISOString();
     let timeline = createCaptureTimeline(trackRecorder.segmentIndex, timelineNow());
+    const trackStartedAt = new Date(timeline.startMs).toISOString();
     trackRecorder.recorder.start(1000);
     trackRecorder.started = true;
     if (paused) {
@@ -646,7 +660,7 @@ export function useLocalRecording(roomName = 'Studio') {
       options?: StartLocalRecordingOptions
     ) => {
       // Guard against double-start
-      if (startingRef.current || recordersRef.current.length || stoppingRef.current) return;
+      if (startingRef.current || recordersRef.current.length || retiredRef.current.length || stoppingRef.current) return;
       startingRef.current = true;
       setStorageWarning(null);
       stopPromiseRef.current = null;
@@ -664,15 +678,13 @@ export function useLocalRecording(roomName = 'Studio') {
         if (sources.length === 0) return;
 
         const recorders: TrackRecorder[] = [];
-        recordersRef.current = recorders;
         for (const source of sources) {
           if (generation !== generationRef.current) { source.cleanup?.(); continue; }
           try {
             const trackRecorder = await createTrackRecorder(source, Boolean(options?.enableWebCodecsSidecar));
             if (trackRecorder) {
               if (generation !== generationRef.current) {
-                await trackRecorder.chunkStore.discard();
-                source.cleanup?.();
+                await discardSingleRecorder(trackRecorder);
               } else recorders.push(trackRecorder);
             } else source.cleanup?.();
           } catch (error) {
@@ -681,8 +693,13 @@ export function useLocalRecording(roomName = 'Studio') {
           }
         }
         if (recorders.length === 0) return;
+        if (generation !== generationRef.current) {
+          await Promise.all(recorders.map(discardSingleRecorder));
+          return;
+        }
 
         // Start all primary MediaRecorder tracks synchronously first so optional sidecars never delay track start
+        recordersRef.current = recorders;
         try {
           for (const trackRecorder of recorders) {
             if (generation !== generationRef.current) throw new Error('Studio closed before recording started.');
@@ -721,7 +738,7 @@ export function useLocalRecording(roomName = 'Studio') {
         }
 
         // Start timer
-        startTimeRef.current = Date.now();
+        startTimeRef.current = recorders[0].capture.timeline!.startMs;
         pausedAtRef.current = null;
         accumulatedPausedMsRef.current = 0;
         timerRef.current = setInterval(() => {
@@ -750,9 +767,9 @@ export function useLocalRecording(roomName = 'Studio') {
     }
 
     if (!pausedAny) return;
-    const pausedAt = Date.now();
+    const pausedAt = timelineNow();
     pausedAtRef.current = pausedAt;
-    const pausedTimelineAt = timelineNow();
+    const pausedTimelineAt = pausedAt;
     for (const trackRecorder of recordersRef.current) {
       if (trackRecorder.capture.timeline) {
         trackRecorder.capture = { ...trackRecorder.capture, timeline: pauseCaptureTimeline(trackRecorder.capture.timeline, pausedTimelineAt) };
@@ -792,7 +809,7 @@ export function useLocalRecording(roomName = 'Studio') {
     }
     const pausedAt = pausedAtRef.current;
     if (pausedAt !== null) {
-      accumulatedPausedMsRef.current += Date.now() - pausedAt;
+      accumulatedPausedMsRef.current += resumedTimelineAt - pausedAt;
     }
     pausedAtRef.current = null;
     setRecordingDuration(getElapsedSeconds());
@@ -822,24 +839,42 @@ export function useLocalRecording(roomName = 'Studio') {
     }));
   }, [getElapsedSeconds, isPaused, isRecording]);
 
-  const stopSingleRecorder = async (trackRecorder: TrackRecorder): Promise<StoppedTrackRecorderResult> => {
+  const stopSingleRecorder = async (
+    trackRecorder: TrackRecorder,
+    allowBrowserDrain = false,
+  ): Promise<StoppedTrackRecorderResult> => {
     const { recorder, chunkStore, cleanup } = trackRecorder;
     try {
       let stopFailed = false;
-      if (recorder.state !== 'inactive') {
-        try { recorder.stop(); } catch { stopFailed = true; }
+      let drainRequestedAt: number | undefined;
+      try {
+        const requestedAt = timelineNow();
+        const isMixedVideo = trackRecorder.kind === 'iso' || trackRecorder.kind === 'program';
+        const drain = stopPrimaryRecording(
+          recorder,
+          allowBrowserDrain && isMixedVideo && !trackRecorder.webCodecsSidecar?.started,
+        );
+        if (drain) {
+          drainRequestedAt = requestedAt;
+          await drain;
+        }
+      } catch {
+        stopFailed = true;
       }
-      const stopTimelineAt = timelineNow();
-      // Wait for MediaRecorder's final data event, including spontaneous stops.
-      const blob = await (stopFailed ? chunkStore.finish(recorder.mimeType) : trackRecorder.finished);
-      const stoppedAt = new Date().toISOString();
+      const stopTimelineAt = drainRequestedAt ?? trackRecorder.captureEndedAt ?? timelineNow();
+      const stoppedAt = new Date(stopTimelineAt).toISOString();
       const timeline = trackRecorder.capture.timeline;
       trackRecorder.capture = finalizeRecordingCaptureMetadata(
         timeline ? { ...trackRecorder.capture, timeline: stopCaptureTimeline(timeline, stopTimelineAt) } : trackRecorder.capture,
         stoppedAt,
       );
+      // Stop the sidecar at the capture boundary too. Saving the primary file
+      // can take time after its final data event.
+      const [blob, sidecar] = await Promise.all([
+        stopFailed ? chunkStore.finish(recorder.mimeType) : trackRecorder.finished,
+        stopWebCodecsSidecar(trackRecorder.webCodecsSidecar, stoppedAt),
+      ]);
       completeTransferTrack(trackRecorder, blob);
-      const sidecar = await stopWebCodecsSidecar(trackRecorder.webCodecsSidecar, stoppedAt);
       return { blob, sidecars: sidecar ? [sidecar] : [] };
     } finally { cleanup?.(); }
   };
@@ -849,6 +884,7 @@ export function useLocalRecording(roomName = 'Studio') {
     if (stopPromiseRef.current) return stopPromiseRef.current;
     if (stoppingRef.current) return Promise.reject(new Error('Recording cancellation is still in progress.'));
     stoppingRef.current = true;
+    generationRef.current++;
 
     // Stop timer
     if (timerRef.current) {
@@ -865,13 +901,12 @@ export function useLocalRecording(roomName = 'Studio') {
     progressiveUploadRef.current = null;
     // Halt background cycles; finish() still uploads the remainder when the caller asks.
     activeUpload?.uploader.stop();
-    const stopPromises = liveRecorders.map((trackRecorder) => stopSingleRecorder(trackRecorder));
+    const stopPromises = liveRecorders.map((trackRecorder) => stopSingleRecorder(trackRecorder, true));
 
-    stopPromiseRef.current = Promise.all(stopPromises).then(
-      (liveResults) => {
+    stopPromiseRef.current = Promise.all([...retired.map(entry => entry.result), ...stopPromises]).then(
+      (results) => {
         // Earlier segments (before a device change) come first, in capture order.
         const activeRecorders = [...retired.map((entry) => entry.recorder), ...liveRecorders];
-        const results = [...retired.map((entry) => entry.result), ...liveResults];
         const files = activeRecorders.flatMap((recorder, index): LocalRecordingFileResult[] => {
           const result = results[index];
           const primary = result.blob && result.blob.size > 0
@@ -957,6 +992,7 @@ export function useLocalRecording(roomName = 'Studio') {
   const cancelRecording = useCallback(async (): Promise<void> => {
     if (stoppingRef.current) return;
     stoppingRef.current = true;
+    generationRef.current++;
 
     if (timerRef.current) {
       clearInterval(timerRef.current);
@@ -972,7 +1008,10 @@ export function useLocalRecording(roomName = 'Studio') {
     progressiveUploadRef.current = null;
     setUploadState(null);
     await Promise.all(activeRecorders.map(discardSingleRecorder));
-    await Promise.all(retired.map((entry) => entry.recorder.chunkStore.discard().catch(() => {})));
+    await Promise.all(retired.map(async entry => {
+      await entry.result;
+      await entry.recorder.chunkStore.discard().catch(() => {});
+    }));
     for (const entry of [...activeRecorders, ...retired.map((item) => item.recorder)]) {
       transferTracksRef.current.delete(entry.chunkStore.id);
     }
@@ -994,7 +1033,7 @@ export function useLocalRecording(roomName = 'Studio') {
    */
   const updateSources = useCallback(async (input: LocalRecordingSource[]): Promise<void> => {
     const cleanupAll = () => input.forEach((source) => source.cleanup?.());
-    if (!recordersRef.current.length || startingRef.current || stoppingRef.current || updatingRef.current) {
+    if ((!recordersRef.current.length && !retiredRef.current.length) || startingRef.current || stoppingRef.current || updatingRef.current) {
       cleanupAll();
       return;
     }
@@ -1012,15 +1051,17 @@ export function useLocalRecording(roomName = 'Studio') {
 
       for (const trackRecorder of recordersRef.current) {
         const source = bySource.get(trackRecorder.sourceId);
-        const inputs = trackRecorder.wav ? trackRecorder.wav.stream.getTracks() : trackRecorder.recorder.stream.getTracks();
-        const allEnded = trackRecorder.recorder.state === 'inactive' || inputs.every((track) => track.readyState === 'ended');
+        const requiredKind = trackRecorder.kind === 'audio' ? 'audio' : 'video';
+        const inputs = trackRecorder.inputTracks.filter(track => track.kind === requiredKind);
+        const allEnded = trackRecorder.recorder.state === 'inactive' || (inputs.length ? inputs : trackRecorder.inputTracks)
+          .every(track => track.readyState === 'ended');
         if (!source) {
           if (allEnded) toRetire.push(trackRecorder); else kept.push(trackRecorder);
           continue;
         }
         used.add(source.id);
         const sourceTrackIds = source.stream.getTracks().map((track) => track.id).sort().join(',');
-        const recordedTrackIds = [...trackRecorder.inputTrackIds].sort().join(',');
+        const recordedTrackIds = trackRecorder.inputTracks.map(track => track.id).sort().join(',');
         if (sourceTrackIds === recordedTrackIds && !allEnded) {
           kept.push(trackRecorder);
           continue;
@@ -1045,7 +1086,14 @@ export function useLocalRecording(roomName = 'Studio') {
         try {
           const trackRecorder = await createTrackRecorder(source, Boolean(startOptionsRef.current?.enableWebCodecsSidecar), segmentIndex);
           if (!trackRecorder) { source.cleanup?.(); continue; }
+          if (generation !== generationRef.current || stoppingRef.current) {
+            await discardSingleRecorder(trackRecorder);
+            continue;
+          }
           startTrackRecorder(trackRecorder, pausedAtRef.current !== null);
+          // Stop, Cancel or unmount can run while the next device is opening.
+          // Give the take ownership of every segment as soon as capture starts.
+          recordersRef.current = [...recordersRef.current, trackRecorder];
           segmentCountsRef.current.set(source.id, segmentIndex + 1);
           started.push(trackRecorder);
         } catch (error) {
@@ -1054,20 +1102,18 @@ export function useLocalRecording(roomName = 'Studio') {
           setStorageWarning(`The ${source.label} track could not continue after a device change.`);
         }
       }
-      if (stoppingRef.current || generation !== generationRef.current) {
-        await Promise.all(started.map(discardSingleRecorder));
-        return;
-      }
+      if (stoppingRef.current || generation !== generationRef.current) return;
       recordersRef.current = [...kept, ...started];
       setRecordingLabels(recordersRef.current.map((recorder) => recorder.label));
       // Close the old segments after the new ones are running, so no audio is lost.
       for (const trackRecorder of toRetire) {
-        try {
-          const result = await stopSingleRecorder(trackRecorder);
-          retiredRef.current.push({ recorder: trackRecorder, result });
-        } catch (error) {
+        // Register immediately so Stop during an outstanding disk write includes this segment.
+        const result = stopSingleRecorder(trackRecorder).catch(error => {
           console.warn(`A recording segment for ${trackRecorder.label} could not be closed:`, error);
-        }
+          setStorageWarning(`The ${trackRecorder.label} segment could not be saved. Check its recovery parts.`);
+          return { blob: null, sidecars: [] };
+        });
+        retiredRef.current.push({ recorder: trackRecorder, result });
       }
     } finally {
       updatingRef.current = false;

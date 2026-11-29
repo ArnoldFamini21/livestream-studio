@@ -11,6 +11,8 @@ import {
   persistLegacyHostSession,
   persistHostSession,
   readHostTokenFromHash,
+  readSavedHostStudios,
+  HOST_STUDIOS_STORAGE_KEY,
   rememberDisplayName,
   upsertSavedHostStudio,
 } from '../src/utils/hostSession.ts';
@@ -152,6 +154,22 @@ describe('host session links', () => {
     assert.equal(isLegacyHostlessCreateResponse({
       hostToken: undefined,
     }), false);
+  });
+
+  it('retains a newly scheduled studio and its private host access when twenty older studios are saved', () => {
+    const old = Array.from({ length: 20 }, (_, index) => ({
+      id: 'old-' + index, name: 'Archive ' + index, hostName: 'Host', hostToken: SAVED_TOKEN,
+      createdAt: new Date(Date.UTC(2026, 0, index + 1)).toISOString(), status: 'ended',
+    }));
+    localStorage.setItem(HOST_STUDIOS_STORAGE_KEY, JSON.stringify(old));
+    const upcoming = { id: 'new-event', name: 'Sunday interview', hostName: 'Host', hostToken: URL_TOKEN,
+      createdAt: '2026-11-29T10:00:00.000Z', scheduledFor: '2026-12-06T10:00:00.000Z' };
+    upsertSavedHostStudio(upcoming);
+    const saved = readSavedHostStudios();
+    assert.deepEqual(saved.filter(studio => studio.name?.toLowerCase().includes('sunday interview')), [upcoming]);
+    assert.equal(saved.length, 20);
+    assert.equal(saved[0].id, 'old-1', 'the oldest archived studio yields the slot');
+    assert.equal(getHostSession(upcoming.id)?.hostToken, URL_TOKEN);
   });
 
   it('uses URL host access ahead of stale session or saved tokens', () => {

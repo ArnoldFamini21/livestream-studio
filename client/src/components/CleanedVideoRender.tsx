@@ -4,6 +4,8 @@ import type { TimeRange } from '../utils/transcriptCleanup.ts';
 import { buildEditListTracks, type EditListTrackInput } from '../utils/editListExport.ts';
 import { buildRenderFileName, getBrowserRenderSupport, type RenderProgress } from '../utils/cleanedRenderPlan.ts';
 import { openRenderOutputFolder, type RenderOutputFolder } from '../utils/renderOutputFolder.ts';
+import type { FinishedEdit } from '../utils/editReview.ts';
+import { YouTubeClipPublisher } from './YouTubeClipPublisher.tsx';
 
 export interface CleanedRenderTrack extends EditListTrackInput {
   id?: string;
@@ -13,6 +15,7 @@ export interface CleanedRenderTrack extends EditListTrackInput {
 interface RenderedFile {
   label: string;
   savedTo: string;
+  clip?: () => Promise<Blob>;
 }
 
 type RenderState =
@@ -53,6 +56,7 @@ export function CleanedVideoRender({
   captions,
   excerpt,
   onDownload,
+  onRendered,
 }: {
   tracks: CleanedRenderTrack[];
   sourceIndex: number;
@@ -63,6 +67,7 @@ export function CleanedVideoRender({
   captions?: { cues: ClipCaptionCue[]; style: ClipCaptionStyle };
   excerpt?: boolean;
   onDownload: (blob: Blob, fileName: string) => void;
+  onRendered?: (edit: FinishedEdit) => void;
 }) {
   const support = useMemo(() => getBrowserRenderSupport(), []);
   const [selected, setSelected] = useState<Set<number>>(() => defaultSelection(tracks, sourceIndex));
@@ -131,7 +136,21 @@ export function CleanedVideoRender({
         });
         const saved = await output.complete(result.buffer);
         if (saved.download) onDownload(saved.download, saved.savedTo);
-        files.push({ label: track.label, savedTo: saved.savedTo });
+        // A File pins the exported revision. Reopening its path later could share a replacement.
+        const finished = saved.download ?? ((onRendered || excerpt) ? await output.getFile?.().catch(() => undefined) : undefined);
+        const getBlob = finished ? async () => finished : null;
+        if (getBlob) onRendered?.({
+          name: saved.savedTo.split('/').pop() || track.label,
+          type: isAudio ? 'audio/mp4' : 'video/mp4', durationSeconds: result.durationSeconds, getBlob,
+        });
+        files.push({
+          label: track.label,
+          savedTo: saved.savedTo,
+          ...(excerpt && !isAudio && getBlob ? { clip: async () => {
+            const file = await getBlob();
+            return file.type.startsWith('video/') ? file : file.slice(0, file.size, 'video/mp4');
+          } } : {}),
+        });
       } catch (error) {
         await output?.discard();
         abortRef.current = null;
@@ -197,6 +216,10 @@ export function CleanedVideoRender({
         ? <>Saved to <strong>{state.folderLabel}</strong>: {state.files.map((file) => file.savedTo.split('/').pop()).join(', ')}</>
         : <>Downloaded {state.files.map((file) => file.savedTo).join(', ')}</>}
     </p>}
+    {state.phase === 'done' && state.files.map(file => file.clip && <div key={file.savedTo}>
+      {state.files.length > 1 && <small>{file.label}</small>}
+      <YouTubeClipPublisher blob={file.clip} label={(file.savedTo.split('/').pop() || file.label).replace(/\.mp4$/i, '')} />
+    </div>)}
     {state.phase === 'cancelled' && <p className="transcript-cleanup__hint" role="status">Render cancelled; the unfinished file was removed.</p>}
     {state.phase === 'error' && <p className="transcript-cleanup__error" role="alert">
       {state.message}{state.files.length > 0 ? ` (finished: ${state.files.map((file) => file.label).join(', ')})` : ''}

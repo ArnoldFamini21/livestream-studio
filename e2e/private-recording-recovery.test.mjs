@@ -59,6 +59,8 @@ test('a guest can reopen and verify saved tracks after the studio is gone', { ti
     await reopened.goto(`${fixture.url}/finish-upload`);
     await reopened.getByRole('heading', { name: 'Offline recovery rehearsal' }).waitFor();
     await reopened.getByText('Interrupted tracks are still available for local recovery.').waitFor();
+    await reopened.getByText(/Your host can download this private backup until/).waitFor();
+    assert.deepEqual(sent, [], 'Opening the recovery screen does not upload guest media');
     await reopened.getByRole('button', { name: 'Finish upload', exact: true }).click();
     await reopened.getByText('1 track verified.').waitFor();
     assert.deepEqual(sent, ['def']);
@@ -126,10 +128,13 @@ test('the original host can see pending guest tracks and download a verified tra
     await recordings.goto(`${fixture.url}/?view=recordings`);
     const recovery = recordings.getByRole('region', { name: 'Recording recovery' });
     await recovery.getByText(roomName, { exact: false }).click();
-    await recovery.getByText('Awaiting upload', { exact: true }).waitFor();
+    const pendingGuest = recovery.getByRole('listitem').filter({ has: recordings.getByText('Studio Guest', { exact: true }) });
+    await pendingGuest.getByText(/Awaiting upload.*Finish upload on their recording device/).waitFor();
+    assert.equal(await pendingGuest.getByRole('button', { name: /Download/ }).count(), 0);
     assert.equal(await recordings.getByText('Record a session in your studio to see it here.', { exact: true }).count(), 0);
     const download = recordings.waitForEvent('download');
-    await recovery.getByRole('button', { name: 'Download Camera' }).click();
+    const verifiedGuest = recovery.getByRole('listitem').filter({ has: recordings.getByText('Camera Operator', { exact: true }) });
+    await verifiedGuest.getByRole('button', { name: 'Download Camera' }).click();
     const exported = await download;
     assert.equal(exported.suggestedFilename(), 'Camera.webm');
     assert.equal(await readFile(await exported.path(), 'utf8'), 'abcdef');

@@ -1,4 +1,6 @@
 import { useEffect, useRef, useCallback, useMemo } from 'react';
+import { registerRecordingPaintTrack } from '../utils/recordingPaintedVideoSource.ts';
+import { useFlushableOpusRecording } from '../utils/primaryRecordingRecorder.ts';
 import { drawParticipantCards } from '../utils/compositorParticipantCards.ts';
 import { CHAT_REACTION_EMOJIS, type ActiveMedia, type BroadcastOrientation, type LivePoll, type LogoPlacement, type LogoPosition, type LogoSize, type QAQuestion, type StageBackground } from '@studio/shared';
 import type { BannerData } from '../components/BannerOverlay.tsx';
@@ -59,6 +61,100 @@ import { drawWidgetCaptureFrame, WIDGET_CAPTURE_ATTRIBUTE, type WidgetCaptureSou
 
 /** The program's frame rate: the canvas stream and the draw timer. */
 const COMPOSITOR_FPS = 30;
+const PROGRAM_FRAME_WAIT_MS = 3_000;
+const PROGRAM_FRAME_MAX_INTERVAL_MS = 500;
+
+interface ProgramTrackProcessor {
+  new (options: { track: MediaStreamTrack; maxBufferSize: number }): {
+    readable: ReadableStream<VideoFrame>;
+  };
+}
+
+/** Confirm that the program stream is delivering frames, using a temporary sink. */
+async function waitForProgramCapture(track: MediaStreamTrack, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted || track.readyState !== 'live') return false;
+
+  // A separate track lets us cancel the probe without affecting the recorder,
+  // relay, or return. No pixels are copied or retained by the probe.
+  const probe = track.clone();
+  try {
+    return await new Promise<boolean>((resolve) => {
+      let previousFrameAt = Number.NEGATIVE_INFINITY;
+      let finished = false;
+      let dispose = () => {};
+      const finish = (ready: boolean) => {
+        if (finished) return;
+        finished = true;
+        window.clearTimeout(timeout);
+        signal.removeEventListener('abort', onAbort);
+        dispose();
+        resolve(ready);
+      };
+      const onAbort = () => finish(false);
+      const timeout = window.setTimeout(onAbort, PROGRAM_FRAME_WAIT_MS);
+      signal.addEventListener('abort', onAbort, { once: true });
+
+      const observeFrame = (at: number) => {
+        if (at > previousFrameAt && at - previousFrameAt <= PROGRAM_FRAME_MAX_INTERVAL_MS) {
+          finish(track.readyState === 'live');
+        }
+        previousFrameAt = at;
+      };
+
+      const Processor = (globalThis as typeof globalThis & { MediaStreamTrackProcessor?: ProgramTrackProcessor }).MediaStreamTrackProcessor;
+      if (Processor) {
+        try {
+          const reader = new Processor({ track: probe, maxBufferSize: 1 }).readable.getReader();
+          dispose = () => { void reader.cancel().catch(() => {}); };
+          void (async () => {
+            while (!finished) {
+              const { done, value: frame } = await reader.read();
+              if (done) { finish(false); break; }
+              const capturedAt = frame.timestamp / 1_000;
+              frame.close();
+              if (!finished) observeFrame(capturedAt);
+            }
+          })().catch(onAbort);
+          return;
+        } catch { /* Fall through to browser playback on unsupported tracks. */ }
+      }
+
+      const video = document.createElement('video');
+      video.muted = true;
+      video.playsInline = true;
+      video.srcObject = new MediaStream([probe]);
+      let stopObserving: (() => void) | undefined;
+      dispose = () => {
+        stopObserving?.();
+        video.pause();
+        video.srcObject = null;
+      };
+      if (typeof video.getVideoPlaybackQuality === 'function') {
+        let frameCount = 0;
+        const poll = window.setInterval(() => {
+          const frames = video.getVideoPlaybackQuality().totalVideoFrames;
+          if (frames === frameCount) return;
+          frameCount = frames;
+          observeFrame(performance.now());
+        }, 50);
+        stopObserving = () => window.clearInterval(poll);
+      } else if (typeof video.requestVideoFrameCallback === 'function') {
+        const draw: VideoFrameRequestCallback = (_now, { mediaTime }) => {
+          observeFrame(mediaTime * 1_000);
+          if (!finished) callback = video.requestVideoFrameCallback(draw);
+        };
+        let callback = video.requestVideoFrameCallback(draw);
+        stopObserving = () => video.cancelVideoFrameCallback?.(callback);
+      } else {
+        finish(false);
+        return;
+      }
+      void video.play().catch(onAbort);
+    });
+  } finally {
+    probe.stop();
+  }
+}
 
 export interface CompositorProps {
   containerRef: React.RefObject<HTMLDivElement>;
@@ -1192,6 +1288,7 @@ export function useCompositor({
       .map(widget => [widget.id, createOverlayQrCanvas(widget.url)]),
   ), [widgets]);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const notifyProgramPaint = useRef<(() => void) | null>(null);
   const compositeStreamRef = useRef<MediaStream | null>(null);
   const logoImageRef = useRef<HTMLImageElement | null>(null);
   const backgroundImageRef = useRef<HTMLImageElement | null>(null);
@@ -1272,6 +1369,7 @@ export function useCompositor({
   useEffect(() => () => {
     compositeStreamRef.current?.getTracks().forEach((track) => track.stop());
     compositeStreamRef.current = null;
+    notifyProgramPaint.current = null;
     canvasRef.current = null;
   }, []);
   useEffect(() => {
@@ -1287,6 +1385,8 @@ export function useCompositor({
       // Capture the canvas video stream at 30 fps
       try {
         compositeStreamRef.current = canvas.captureStream(COMPOSITOR_FPS);
+        const programTrack = compositeStreamRef.current.getVideoTracks()[0];
+        if (useFlushableOpusRecording && programTrack) notifyProgramPaint.current = registerRecordingPaintTrack(programTrack, canvas);
       } catch (err) {
         console.warn('captureStream not supported in this environment');
       }
@@ -1312,11 +1412,11 @@ export function useCompositor({
       if (clip && !clip.paused && !clip.ended && canDrawMediaVideo(clip, window.location.href) && clip.readyState >= clip.HAVE_CURRENT_DATA) {
         ctx.fillStyle = '#000';
         ctx.fillRect(0, 0, ctx.canvas.width, ctx.canvas.height);
-        if (drawVideoElementFrame(ctx, clip, 0, 0, ctx.canvas.width, ctx.canvas.height, 'contain')) return;
+        if (drawVideoElementFrame(ctx, clip, 0, 0, ctx.canvas.width, ctx.canvas.height, 'contain')) return true;
       }
       drawStageBackground(ctx, streamScreen.background, backgroundImageRef.current);
       drawStreamScreen(ctx, streamScreen, logoImageRef.current, Date.now());
-      return;
+      return true;
     }
 
     drawStageBackground(ctx, stageBackground, backgroundImageRef.current, backgroundVideo);
@@ -1557,6 +1657,7 @@ export function useCompositor({
         return drawVideoElementFrame(ctx, stinger, 0, 0, ctx.canvas.width, ctx.canvas.height, 'cover');
       });
     }
+    return true;
   }, [containerRef, mediaSourceRef, banners, lowerThirds, timers, tickers, widgets, qrOverlays, activeMedia, activeMediaSlideIndex, highlightedComment, highlightedQA, highlightedPoll, floatingReactions, caption, stageBackground, brandColor, logoPlacement, logoPosition, logoSize, logoOpacity, streamScreen, sceneTransition, brandFontFamily, chatOverlay, widgetCaptureSources]);
 
   // Frames come from a worker timer at the output rate, not requestAnimationFrame,
@@ -1571,7 +1672,9 @@ export function useCompositor({
     // the faces (bounded, so a missing font never holds the program back).
     void loadCanvasFonts().then(() => {
       if (cancelled) return;
-      ticker = createFrameTicker(COMPOSITOR_FPS, () => drawLoopRef.current());
+      ticker = createFrameTicker(COMPOSITOR_FPS, () => {
+        if (drawLoopRef.current()) notifyProgramPaint.current?.();
+      });
     });
     return () => {
       cancelled = true;
@@ -1588,5 +1691,10 @@ export function useCompositor({
     return observeCompositorLayout(container, () => cache.invalidate(performance.now()));
   }, [containerRef, isActive]);
 
-  return { compositeStreamRef, compositeCanvasRef: canvasRef };
+  const waitForProgramFrames = useCallback((signal: AbortSignal) => {
+    const track = compositeStreamRef.current?.getVideoTracks()[0];
+    return track ? waitForProgramCapture(track, signal) : Promise.resolve(false);
+  }, []);
+
+  return { compositeStreamRef, compositeCanvasRef: canvasRef, waitForProgramFrames };
 }

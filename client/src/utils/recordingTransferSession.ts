@@ -332,6 +332,14 @@ export function createTransferSender(options: TransferSenderOptions): TransferSe
 // Host side
 // ---------------------------------------------------------------------------
 
+/** The folder retained its failed checkpoints and opened an empty replacement.
+ * The guest still owns its original until it receives a successful acknowledgement. */
+export class ReplayGuestRecording extends Error {
+  constructor(readonly replacement: ReceivedTrackSink) {
+    super('Resend the verified guest original to the replacement recording file.');
+  }
+}
+
 /** Where one received track is written (the host's recording folder). */
 export interface ReceivedTrackSink {
   write(bytes: Uint8Array): Promise<void>;
@@ -670,9 +678,21 @@ export function createTransferReceiver(options: TransferReceiverOptions): Transf
         await registry.reportComplete(entry);
         sendControl({ t: 'done', id, bytes: result.bytes, ok: true, path: result.path });
       } catch (error) {
-        entry.status = 'failed';
-        entry.error = error instanceof Error ? error.message : 'The track could not be saved.';
-        refuseTrack(entry);
+        if (error instanceof ReplayGuestRecording) {
+          entry.sink = Promise.resolve(error.replacement);
+          entry.received = error.replacement.accepted();
+          const lane = [...lanes.values()].find(candidate => candidate.id === id);
+          if (lane) {
+            lane.state.received = entry.received;
+            lane.state.awaitingOffset = entry.received;
+            lane.state.epoch = (lane.state.epoch + 1) & 0xffff;
+          }
+          sendControl({ t: 'resume', id, offset: entry.received });
+        } else {
+          entry.status = 'failed';
+          entry.error = error instanceof Error ? error.message : 'The track could not be saved.';
+          refuseTrack(entry);
+        }
       }
       entry.finishing = undefined;
       registry.notify();

@@ -64,7 +64,10 @@ export interface RecordingMediaExportHandoff extends RecordingExportJobResponse 
   savedAt: string;
 }
 
+export interface ReviewStudio { id: string; name: string }
+
 export interface LocalRecordingSession {
+  reviewStudio?: ReviewStudio;
   id: string;
   roomName: string;
   createdAt: string;
@@ -191,7 +194,12 @@ export async function persistRecordingSession(input: SaveRecordingSessionInput):
     };
 
     const transaction = db.transaction([SESSION_STORE, FILE_STORE], 'readwrite');
-    transaction.objectStore(SESSION_STORE).put(session);
+    const sessions = transaction.objectStore(SESSION_STORE);
+    if (input.id) {
+      const existing = await requestToPromise<LocalRecordingSession | undefined>(sessions.get(input.id));
+      if (existing?.reviewStudio) session.reviewStudio = existing.reviewStudio;
+    }
+    sessions.put(session);
     const fileStore = transaction.objectStore(FILE_STORE);
     input.files.forEach((file, index) => {
       const metadata = files[index];
@@ -233,6 +241,31 @@ async function getRecordingFiles(sessionId: string): Promise<LocalRecordingFileR
   }
 }
 
+// Older recordings acquire an owner only when the host shares an edit. A single
+// IndexedDB transaction also protects against two studios claiming one local take.
+export async function recordingReviewStudio(
+  sessionId: string, action: 'read' | 'claim' | 'release', studio: ReviewStudio,
+): Promise<ReviewStudio | undefined> {
+  const db = await openRecordingDb();
+  try {
+    const transaction = db.transaction(SESSION_STORE, action === 'read' ? 'readonly' : 'readwrite');
+    const store = transaction.objectStore(SESSION_STORE);
+    const session = await requestToPromise<LocalRecordingSession | undefined>(store.get(sessionId));
+    if (!session) throw new Error('This recording is no longer in the library.');
+    if (action === 'claim' && !session.reviewStudio) {
+      session.reviewStudio = studio;
+      store.put(session);
+    } else if (action === 'release' && session.reviewStudio?.id === studio.id) {
+      delete session.reviewStudio;
+      store.put(session);
+    }
+    await transactionDone(transaction);
+    return session.reviewStudio;
+  } finally {
+    db.close();
+  }
+}
+
 async function deleteRecordingSession(sessionId: string): Promise<void> {
   const db = await openRecordingDb();
   try {
@@ -241,8 +274,13 @@ async function deleteRecordingSession(sessionId: string): Promise<void> {
       db.transaction(FILE_STORE, 'readonly').objectStore(FILE_STORE).index('sessionId').getAll(IDBKeyRange.only(sessionId))
     );
     const transaction = db.transaction([SESSION_STORE, FILE_STORE, RECORDING_TRANSCRIPT_STORE], 'readwrite');
+    const sessions = transaction.objectStore(SESSION_STORE);
+    const current = await requestToPromise<LocalRecordingSession | undefined>(sessions.get(sessionId));
+    if (current?.reviewStudio) {
+      throw new Error(`Open Share for review in ${current.reviewStudio.name} and revoke the review link before deleting this recording.`);
+    }
     transaction.objectStore(RECORDING_TRANSCRIPT_STORE).delete(sessionId);
-    transaction.objectStore(SESSION_STORE).delete(sessionId);
+    sessions.delete(sessionId);
     const fileStore = transaction.objectStore(FILE_STORE);
     files.forEach((file) => fileStore.delete(file.id));
     await transactionDone(transaction);

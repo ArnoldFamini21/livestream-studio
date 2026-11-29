@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
+import { Input, InputVideoTrack, VideoSampleSink } from 'mediabunny';
 
 import {
-  KeepRangeMapper,
+  mapVideoFrames,
   applyEdgeFades,
   buildRenderFileName,
   chooseRenderVideoBitrate,
@@ -30,16 +31,36 @@ describe('cleaned render planning', () => {
     assert.match(noAudio.reason || '', /audio/);
   });
 
-  it('drops frames inside cuts and re-times kept ones', () => {
-    const mapper = new KeepRangeMapper(segments);
-    assert.equal(mapper.map(0), 0);
-    assert.equal(mapper.map(1.5), 1.5);
-    assert.equal(mapper.map(2.4), null);
-    assert.equal(mapper.done, false);
-    assert.equal(mapper.map(3), 2);
-    assert.equal(mapper.map(4.5), 3.5);
-    assert.equal(mapper.map(5), null);
-    assert.equal(mapper.done, true);
+  it('keeps the frame already on screen at a camera cut until the next source frame', async () => {
+    const closed: number[] = [];
+    async function* samples() {
+      for (const time of [2.2, 3.05, 3.45]) {
+        yield { timestamp: 10 + time, duration: 0.05, time, close() { closed.push(time); } };
+      }
+    }
+    const cut = [{ sourceStart: 2.4, sourceEnd: 3.5, recordStart: 2.4 }];
+    const output = [];
+    for await (const { sample, timestamp, duration } of mapVideoFrames(samples(), 10, cut, 3.5)) {
+      output.push([sample.time, Number(timestamp.toFixed(2)), Number(duration.toFixed(2))]);
+    }
+    assert.deepEqual(output, [[2.2, 2.4, 0.65], [3.05, 3.05, 0.4], [3.45, 3.45, 0.05]]);
+    assert.deepEqual(closed, [2.2, 3.05, 3.45]);
+  });
+
+  it('maps the same held picture across removed footage and releases decoded samples on cancellation', async () => {
+    const closed: number[] = [];
+    async function* samples() {
+      for (const time of [0, 4, 4.5]) yield { timestamp: time, duration: 0.5, close() { closed.push(time); } };
+    }
+    const frames = mapVideoFrames(samples(), 0, segments);
+    const first = await frames.next();
+    assert.ok(!first.done);
+    assert.deepEqual([first.value.timestamp, first.value.duration], [0, 2]);
+    const second = await frames.next();
+    assert.ok(!second.done);
+    assert.deepEqual([second.value.timestamp, second.value.duration], [2, 1]);
+    await frames.return();
+    assert.deepEqual(closed, [0, 4]);
   });
 
   it('splits an audio block that straddles a cut', () => {
@@ -83,6 +104,49 @@ describe('cleaned render planning', () => {
       output: { writable: null, complete: async () => ({ savedTo: '' }), discard: async () => {} },
     }), /Nothing of Program is kept/);
   });
+});
+
+describe('cleaned export preserves source audio', () => {
+  for (const mode of ['unsupported decoder', 'unsupported encoder', 'no audio track'] as const) {
+    it(mode, async t => {
+      const video = Object.create(InputVideoTrack.prototype);
+      Object.assign(video, {
+        canDecode: async () => true, getDisplayWidth: async () => 320, getDisplayHeight: async () => 180,
+      });
+      t.mock.method(Input.prototype, 'getPrimaryVideoTrack', async () => video);
+      t.mock.method(Input.prototype, 'getPrimaryAudioTrack', async () => mode === 'no audio track' ? null : {
+        codec: 'opus', canDecode: async () => mode !== 'unsupported decoder',
+        getSampleRate: async () => 48_000, getNumberOfChannels: async () => 1,
+      });
+      t.mock.method(Input.prototype, 'getFirstTimestamp', async () => 0);
+      t.mock.method(VideoSampleSink.prototype, 'samples', async function* () {});
+      for (const key of ['VideoEncoder', 'AudioEncoder']) {
+        const original = Object.getOwnPropertyDescriptor(globalThis, key);
+        Object.defineProperty(globalThis, key, { configurable: true, value: class {
+          static async isConfigSupported() { return { supported: key === 'VideoEncoder' }; }
+        } });
+        t.after(() => {
+          if (original) Object.defineProperty(globalThis, key, original);
+          else Reflect.deleteProperty(globalThis, key);
+        });
+      }
+
+      const render = renderCleanedTrack({
+        blob: new Blob(['input media is supplied by the test tracks']), label: 'Program', segments,
+        output: { writable: null, complete: async () => ({ savedTo: '' }), discard: async () => {} },
+      });
+      if (mode === 'unsupported decoder') {
+        await assert.rejects(render, /cannot decode the opus audio in Program/);
+      } else if (mode === 'unsupported encoder') {
+        await assert.rejects(render, /no audio encoder for MP4/);
+      } else {
+        const result = await render;
+        assert.equal(result.hasVideo, true);
+        assert.equal(result.hasAudio, false);
+        assert.equal(result.audioCodec, null);
+      }
+    });
+  }
 });
 
 class FakeFile {
@@ -163,6 +227,8 @@ describe('render output folder', () => {
     await writer.write({ type: 'write', data: new Uint8Array([9]), position: 1 });
     await writer.close();
     assert.deepEqual(await output.complete(), { savedTo: 'X9 Pro/Arnold Studio/Exports/take_cleaned.mp4' });
+    const reviewFile = await output.getFile!();
+    assert.deepEqual([...new Uint8Array(await reviewFile.arrayBuffer())], [1, 9, 3, 4]);
     const exports = root.directories.get('Arnold Studio')!.directories.get('Exports')!;
     assert.deepEqual([...exports.files.get('take_cleaned.mp4')!.data], [1, 9, 3, 4]);
 

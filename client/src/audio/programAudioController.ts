@@ -2,6 +2,7 @@ import type { AudioTrackLike, ProgramAudioInput, ProgramAudioMixerChanges } from
 
 export interface ControlledAudioMix<TTrack extends AudioTrackLike> {
   readonly track: TTrack & { clone(): TTrack; stop(): void };
+  cloneTrack?(): TTrack;
   update(inputs: Iterable<ProgramAudioInput<TTrack>>): ProgramAudioMixerChanges;
   clear(): void;
   dispose(): void;
@@ -60,7 +61,7 @@ export class ProgramAudioController<TTrack extends AudioTrackLike & { clone(): T
     }
     this.leases += 1;
     this.reconcile();
-    const track = this.mix.track.clone();
+    const track = this.mix.cloneTrack?.() ?? this.mix.track.clone();
     const generation = this.generation;
     let released = false;
     return {

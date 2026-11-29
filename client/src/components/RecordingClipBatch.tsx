@@ -6,6 +6,7 @@ import {
 } from "../utils/recordingClipBatch.ts";
 import { buildClipFileName, captureRecordingClip, formatClipTimecode, type ClipRenderOptions } from "../utils/recordingClips.ts";
 import type { TranscriptWord } from "../utils/transcriptCleanup.ts";
+import { YouTubeClipPublisher } from "./YouTubeClipPublisher.tsx";
 
 export interface BatchClipOutput {
   blob: Blob;
@@ -55,6 +56,7 @@ export function RecordingClipBatch({
   const [reviewId, setReviewId] = useState<string | null>(null);
   const [packing, setPacking] = useState(false);
   const [savingId, setSavingId] = useState<string | null>(null);
+  const [uploadingId, setUploadingId] = useState<string | null>(null);
   const [savedIds, setSavedIds] = useState<string[]>([]);
   const [error, setError] = useState("");
   const renderController = useRef<AbortController | null>(null);
@@ -72,7 +74,7 @@ export function RecordingClipBatch({
   const chosen = suggestions.filter((clip) => !getBatchClipIssue(clip) && selected.includes(keyFor(clip)));
   const ready = entries.flatMap((entry) => entry.status === "ready" ? [entry.output] : []);
   const busy = disabled || running;
-  const reviewBusy = busy || packing || savingId !== null;
+  const reviewBusy = busy || packing || savingId !== null || uploadingId !== null;
 
   async function run(clips: ClipSuggestion[]) {
     if (disabled || renderController.current || clips.length === 0) return;
@@ -213,6 +215,11 @@ export function RecordingClipBatch({
                       </button>
                     </div>
                     {reviewId === entry.clip.id && <ClipReview output={entry.output} />}
+                    <YouTubeClipPublisher
+                      blob={entry.output.blob} label={entry.output.label}
+                      disabled={busy || packing || savingId !== null || (uploadingId !== null && uploadingId !== entry.clip.id)}
+                      onUploadingChange={(uploading) => setUploadingId(uploading ? entry.clip.id : null)}
+                    />
                   </>
                 )}
               </li>

@@ -1,3 +1,5 @@
+import { copyTakeParts, hashesForPieces, matchesRecordingHashes } from './recordingTakeIntegrity.ts';
+
 interface ChunkWritable {
   write(data: Blob): Promise<void>;
   close(): Promise<void>;
@@ -69,14 +71,24 @@ export function createRecordingChunkStore(
         let writable: ChunkWritable | undefined;
         try {
           const handle = await directory.getFileHandle(filename, { create: true });
-          writable = await handle.createWritable();
-          await writable.write(bytes);
-          await writable.close();
-          const committed = await handle.getFile();
-          if (committed.size !== bytes.size) throw new Error('Incomplete recording chunk');
-          commitPart(committed);
-          diskFiles.push(filename);
-          return;
+          const expected = await hashesForPieces(batch.chunks, new WeakMap());
+          for (let attempt = 0; attempt < 2; attempt++) {
+            writable = await handle.createWritable();
+            if (attempt === 0) await writable.write(bytes);
+            else {
+              const retry = writable;
+              await copyTakeParts(batch.chunks, { write: data => retry.write(new Blob([data])) });
+            }
+            await writable.close();
+            writable = undefined;
+            const committed = await handle.getFile();
+            if (await matchesRecordingHashes(committed, expected)) {
+              commitPart(committed);
+              diskFiles.push(filename);
+              return;
+            }
+          }
+          throw new Error('The browser recording chunk did not match its source after a retry.');
         } catch (error) {
           // Keep this chunk and all later chunks in order in memory. Earlier
           // committed Files remain disk-backed and are included in the result.

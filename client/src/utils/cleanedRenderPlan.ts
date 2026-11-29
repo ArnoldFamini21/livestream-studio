@@ -27,31 +27,38 @@ export function getBrowserRenderSupport(scope: unknown = globalThis): BrowserRen
 }
 
 /**
- * Maps media times of one track (seconds from its first frame) onto the
- * cleaned timeline. Calls must come in non-decreasing time order (decode
- * order of a whole file), which keeps every lookup O(1) amortized.
+ * A picture is displayed until its successor. The decoder also supplies the
+ * frame already on screen when a requested range starts between two frames.
  */
-export class KeepRangeMapper {
-  private index = 0;
-
-  constructor(private readonly segments: readonly EditSegment[]) {}
-
-  /** The cleaned-timeline time of a frame shown at `seconds`, or null when it is cut. */
-  map(seconds: number): number | null {
-    while (this.index < this.segments.length && seconds >= this.segments[this.index].sourceEnd) this.index += 1;
-    const segment = this.segments[this.index];
-    if (!segment || seconds < segment.sourceStart) return null;
-    return segment.recordStart + (seconds - segment.sourceStart);
+export async function* mapVideoFrames<T extends { timestamp: number; duration: number; close(): void }>(
+  samples: AsyncIterable<T>, origin: number, segments: readonly EditSegment[], coveredEnd?: number,
+) {
+  let index = 0;
+  let held: T | undefined;
+  function* overlaps(sample: T, end: number) {
+    const start = sample.timestamp - origin;
+    while (index < segments.length) {
+      const segment = segments[index];
+      if (segment.sourceStart >= end) return;
+      const from = Math.max(start, segment.sourceStart);
+      const to = Math.min(end, segment.sourceEnd);
+      if (from < to) yield { sample, timestamp: segment.recordStart + from - segment.sourceStart, duration: to - from };
+      if (end < segment.sourceEnd) return;
+      index++;
+    }
   }
-
-  /** Trim a frame that straddles the current edit boundary. Call after map. */
-  clipDuration(seconds: number, duration: number): number {
-    return Math.max(0, Math.min(duration, (this.segments[this.index]?.sourceEnd ?? seconds) - seconds));
-  }
-
-  /** Nothing after this time is kept. */
-  get done(): boolean {
-    return this.index >= this.segments.length;
+  try {
+    for await (const next of samples) {
+      const previous = held;
+      held = next;
+      if (previous) {
+        try { yield* overlaps(previous, next.timestamp - origin); }
+        finally { previous.close(); }
+      }
+    }
+    if (held) yield* overlaps(held, coveredEnd ?? held.timestamp - origin + (held.duration || 1 / 30));
+  } finally {
+    held?.close();
   }
 }
 

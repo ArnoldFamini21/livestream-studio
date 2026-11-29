@@ -165,13 +165,13 @@ export function createFolderRecordingTrackStoreFactory(options: FolderRecordingT
                 // Stitching failed, but every part is committed on the drive:
                 // hand back the parts in order so the take stays playable.
                 onStorageFailure(error instanceof Error ? error.message : 'The recording file could not be finished.', error);
-                const parts = await writer.snapshot(mimeType);
+                const parts = await writer.snapshot(mimeType, true);
                 return finishOptions?.header ? new Blob([finishOptions.header, parts.slice(finishOptions.header.size)], { type: mimeType }) : parts;
               }
             }
           }
           const fallbackStore = fallback as RecordingTrackStore | null;
-          const committed = writer ? (await writer.snapshot(mimeType)).slice(0, writer.committedBytes()) : new Blob([]);
+          const committed = writer ? (await writer.snapshot(mimeType, true)).slice(0, writer.committedBytes()) : new Blob([]);
           const rest = fallbackStore ? await fallbackStore.finish(mimeType) : new Blob([]);
           const whole = new Blob([committed, rest], { type: mimeType });
           const header = finishOptions?.header;

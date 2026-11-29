@@ -9,6 +9,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./youtubeLive": {
+      "types": "./dist/youtubeLive.d.ts",
+      "import": "./dist/youtubeLive.js"
     }
   },
   "scripts": {

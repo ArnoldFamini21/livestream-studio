@@ -1,3 +1,4 @@
+import { copyTakeParts, hashesForPieces, matchesRecordingHashes, type RecordingHashes } from './recordingTakeIntegrity.ts';
 import { safeName, type RecordingFolderDirectoryHandle, type RecordingFolderFileHandle } from './recordingFolderSave.ts';
 
 /**
@@ -9,20 +10,22 @@ import { safeName, type RecordingFolderDirectoryHandle, type RecordingFolderFile
  * Crash safety: browsers stage FileSystemWritableFileStream data in a hidden
  * swap file until close(), so one long-lived writable would lose the whole
  * take on a crash. Instead, footage is committed in small part files
- * (`<track>.webm.parts/000001.part`) that are closed every few seconds, and
- * stitched into the final file when the track ends. A crash leaves at most
+ * (`<track>.webm.parts/000001.part`) that are closed every few seconds.
+ * Large videos also build their final file progressively while those parts
+ * remain on disk. Other tracks stitch the parts on stop. A crash leaves at most
  * the last few seconds uncommitted; the parts can be joined by any tool
  * (`cat 0*.part > track.webm`).
  */
 
 export interface TakeFileWritable {
-  write(data: Blob): Promise<void>;
+  write(data: Blob | Uint8Array<ArrayBuffer>): Promise<void>;
   close(): Promise<void>;
   abort?(reason?: unknown): Promise<void>;
 }
 
 export interface TakeFileHandle extends RecordingFolderFileHandle {
-  createWritable(options?: { keepExistingData?: boolean }): Promise<TakeFileWritable>;
+  createWritable(options?: { keepExistingData?: boolean; mode?: 'exclusive' }): Promise<TakeFileWritable>;
+  isSameEntry?(other: TakeFileHandle): Promise<boolean>;
 }
 
 export interface TakeDirectoryHandle extends RecordingFolderDirectoryHandle {
@@ -34,7 +37,7 @@ export interface TakeDirectoryHandle extends RecordingFolderDirectoryHandle {
 export const TAKE_MANIFEST_FILE_NAME = 'take-manifest.json';
 export const DEFAULT_PART_BYTES = 4 * 1024 * 1024;
 export const DEFAULT_PART_MS = 5_000;
-const STITCH_BATCH_BYTES = 16 * 1024 * 1024;
+const PROGRESSIVE_VIDEO_BYTES = 8 * 1024 * 1024;
 
 const pad = (value: number, length = 2) => String(value).padStart(length, '0');
 
@@ -95,6 +98,7 @@ async function uniqueFileName(directory: TakeDirectoryHandle, fileName: string, 
     const key = candidate.toLowerCase();
     if (reserved.has(key)) continue;
     if (await entryExists(directory, candidate) || await entryExists(directory, `${candidate}.parts`)) continue;
+    if (reserved.has(key)) continue;
     reserved.add(key);
     return candidate;
   }
@@ -105,7 +109,7 @@ async function writeWholeFile(directory: TakeDirectoryHandle, name: string, data
   const handle = await directory.getFileHandle(name, { create: true });
   const writable = await handle.createWritable({ keepExistingData: false });
   try {
-    await writable.write(data);
+    await copyTakeParts([data], writable);
     await writable.close();
   } catch (error) {
     try { await writable.abort?.(error); } catch { /* Keep the original failure. */ }
@@ -116,23 +120,142 @@ async function writeWholeFile(directory: TakeDirectoryHandle, name: string, data
   return file;
 }
 
-/**
- * Composite Blobs retain references to the disk-backed parts. Batching
- * reduces writes across the file stream without reading the track into memory.
- */
-function* stitchBatches(pieces: Blob[]): IterableIterator<Blob> {
-  let batch: Blob[] = [];
-  let bytes = 0;
-  for (const piece of pieces) {
-    if (bytes && bytes + piece.size > STITCH_BATCH_BYTES) {
-      yield batch.length === 1 ? batch[0] : new Blob(batch);
-      batch = [];
-      bytes = 0;
+/** Check both file identity and its version before retrying or removing a
+ * failed write. A replacement in the user's folder must survive the retry. */
+async function ownsFile(directory: TakeDirectoryHandle, name: string, handle: TakeFileHandle, size: number, modified: number | undefined) {
+  if (!handle.isSameEntry) return false;
+  const current = await directory.getFileHandle(name);
+  if (!await handle.isSameEntry(current)) return false;
+  const file = await current.getFile();
+  return file.size === size && (file as File).lastModified === modified;
+}
+
+/** Inputs remain available until close and read-back both succeed. One
+ * verified rewrite repairs a transient same-size write failure. */
+async function writeVerifiedTrackFile(directory: TakeDirectoryHandle, name: string, pieces: Blob[], known?: RecordingHashes) {
+  const handle = await directory.getFileHandle(name, { create: true });
+  const empty = await handle.getFile();
+  if (empty.size) throw new Error('A file with this name already exists.');
+  let written = empty;
+  let expected = known;
+  try {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (attempt && !await ownsFile(directory, name, handle, written.size, (written as File).lastModified)) {
+        throw new Error('The recording destination changed during verification.');
+      }
+      const writable = await handle.createWritable({ keepExistingData: false, mode: 'exclusive' });
+      const hashes: RecordingHashes = [];
+      try {
+        await copyTakeParts(pieces, writable, expected ? undefined : hashes);
+        await writable.close();
+      } catch (error) {
+        try { await writable.abort?.(error); } catch { /* Already closed. */ }
+        throw error;
+      }
+      expected ??= hashes;
+      written = await handle.getFile();
+      if (await matchesRecordingHashes(written, expected)) {
+        if (handle.isSameEntry && !await ownsFile(directory, name, handle, written.size, (written as File).lastModified)) {
+          throw new Error('The recording destination changed during verification.');
+        }
+        return { file: written, hashes: expected };
+      }
     }
-    batch.push(piece);
-    bytes += piece.size;
+    throw new FolderRecordingIntegrityError('The saved recording bytes did not match after a retry.', expected!);
+  } catch (error) {
+    try {
+      if (await ownsFile(directory, name, handle, written.size, (written as File).lastModified)) await directory.removeEntry?.(name);
+    } catch { /* Leave the file alone when ownership cannot be established. */ }
+    if (known && isNamedError(error, 'NotReadableError')) {
+      throw new FolderRecordingIntegrityError('The saved recording could not be read for verification.', known);
+    }
+    throw error;
   }
-  if (batch.length) yield batch.length === 1 ? batch[0] : new Blob(batch);
+}
+
+/** Keep the final browser swap file caught up with durable parts during a long take.
+ * The public filename remains empty until close. Parts stay authoritative after a crash. */
+function createProgressiveVideoFile(directory: TakeDirectoryHandle, fileName: string, parts: Blob[]) {
+  let handle: TakeFileHandle | undefined;
+  let writable: TakeFileWritable | undefined;
+  let originalModified: number | undefined;
+  let copied = 0;
+  let disabled = !/\.(?:mp4|webm)$/i.test(fileName);
+  let settling = false;
+  let work: Promise<void> | undefined;
+
+  const stillOwnsTarget = async (size: number, modified: number | undefined) =>
+    handle ? ownsFile(directory, fileName, handle, size, modified) : false;
+  const release = async () => {
+    try { await writable?.abort?.(); } catch { /* Closing may already have failed. */ }
+    try {
+      if (await stillOwnsTarget(0, originalModified)) await directory.removeEntry?.(fileName);
+    } catch { /* Never delete another file when ownership cannot be verified. */ }
+    writable = undefined;
+    handle = undefined;
+  };
+  const catchUp = async () => {
+    while (writable && copied < parts.length && !disabled) {
+      await copyTakeParts([parts[copied]], writable);
+      copied++;
+    }
+  };
+  const advance = (bytes: number) => {
+    if (settling || disabled || work || bytes < PROGRESSIVE_VIDEO_BYTES) return;
+    work = (async () => {
+      if (!handle) {
+        const checkpoints = await directory.getDirectoryHandle(fileName + '.parts');
+        if (!(await checkpoints.getFileHandle('000001.part')).isSameEntry) {
+          disabled = true;
+          return;
+        }
+        if (await entryExists(directory, fileName)) throw new Error('Destination already exists.');
+        const fresh = await directory.getFileHandle(fileName, { create: true });
+        const empty = await fresh.getFile();
+        if (empty.size) throw new Error('Destination already contains data.');
+        handle = fresh;
+        originalModified = (empty as File).lastModified;
+        writable = await fresh.createWritable({ keepExistingData: false, mode: 'exclusive' });
+      }
+      await catchUp();
+    })().catch(async () => { disabled = true; await release(); }).finally(() => {
+      work = undefined;
+      if (copied < parts.length) advance(bytes);
+    });
+  };
+  return {
+    advance,
+    async discard() {
+      settling = true;
+      disabled = true;
+      await work;
+      await release();
+    },
+    async finish(expected: number, hashes: RecordingHashes, header?: Blob): Promise<Blob | null> {
+      settling = true;
+      await work;
+      if (!writable || !handle) return null;
+      try {
+        // Header rewriting is used by WAV; the regular copy path handles it.
+        if (header) { await release(); return null; }
+        await catchUp();
+        if (!await stillOwnsTarget(0, originalModified)) { await release(); return null; }
+        await writable.close();
+        const file = await handle.getFile();
+        if (file.size !== expected || !await matchesRecordingHashes(file, hashes)) {
+          if (await stillOwnsTarget(file.size, (file as File).lastModified)) await directory.removeEntry?.(fileName);
+          throw new Error('The staged video did not match its verified checkpoints.');
+        }
+        if (!await stillOwnsTarget(file.size, (file as File).lastModified)) throw new Error('Destination changed during verification.');
+        writable = undefined;
+        handle = undefined;
+        return file;
+      } catch {
+        await release();
+        return null;
+      }
+    },
+  };
 }
 
 export interface FolderTrackWriterOptions {
@@ -141,7 +264,18 @@ export interface FolderTrackWriterOptions {
   now?: () => number;
 }
 
+export class FolderRecordingIntegrityError extends Error {
+  constructor(message: string, readonly originalHashes: RecordingHashes) {
+    super(message);
+    this.name = 'FolderRecordingIntegrityError';
+  }
+}
+
 export interface FolderTrackFinishOptions {
+  /** A replacement guest transfer must reproduce the original input byte for byte. */
+  originalHashes?: RecordingHashes;
+  /** Persist the source proof before final bytes can become visible to another visit. */
+  beforeFinalWrite?(hashes: RecordingHashes): Promise<void>;
   mimeType?: string;
   /** Replaces the first `header.size` bytes (e.g. a WAV header with real sizes). */
   header?: Blob;
@@ -165,7 +299,7 @@ export interface FolderTrackWriter {
   append(data: Blob): Promise<void>;
   /** Commit everything buffered now. */
   flush(): Promise<void>;
-  snapshot(mimeType?: string): Promise<Blob>;
+  snapshot(mimeType?: string, verify?: boolean): Promise<Blob>;
   /** Stitch the parts into the final file, verify its size and remove the parts. */
   finish(options?: FolderTrackFinishOptions): Promise<Blob>;
   /** Remove the parts and any partial final file. */
@@ -186,6 +320,8 @@ export function createFolderTrackWriter(
   const partsName = `${fileName}.parts`;
   let partsDirectory: Promise<TakeDirectoryHandle> | undefined;
   const committed = [...savedParts];
+  const verified = new WeakMap<Blob, RecordingHashes>();
+  const progressive = createProgressiveVideoFile(directory, fileName, committed);
   let committedSize = committed.reduce((total, part) => total + part.size, 0);
   let pending: Blob[] = [];
   let pendingSize = 0;
@@ -208,16 +344,19 @@ export function createFolderTrackWriter(
       if (failure) { failure.unwritten.push(...batch); return; }
       try {
         const parts = await getPartsDirectory();
-        const file = await writeWholeFile(parts, `${String(committed.length + 1).padStart(6, '0')}.part`, new Blob(batch));
+        const { file, hashes } = await writeVerifiedTrackFile(parts, `${String(committed.length + 1).padStart(6, '0')}.part`, batch);
+        verified.set(file, hashes);
         if (file.size !== batchSize) throw new Error('Recording part size mismatch');
         committed.push(file);
         committedSize += file.size;
+        if (!finished && !aborted) progressive.advance(committedSize);
       } catch (error) {
         failure = new FolderTrackWriteError(
           `Could not write “${path}”: ${error instanceof Error ? error.message : 'the folder is not writable'}`,
           [...batch],
           error,
         );
+        await progressive.discard();
       }
     });
     return queue;
@@ -248,9 +387,14 @@ export function createFolderTrackWriter(
       await commit();
       if (failure) throw failure;
     },
-    async snapshot(mimeType = '') {
+    async snapshot(mimeType = '', verify = false) {
       await queue;
-      return new Blob([...committed, ...(failure ? failure.unwritten : []), ...pending], { type: mimeType });
+      const pieces = [...committed, ...(failure ? failure.unwritten : []), ...pending];
+      const result = new Blob(pieces, { type: mimeType });
+      if (verify && !await matchesRecordingHashes(result, await hashesForPieces(pieces, verified))) {
+        throw new Error(`Unable to verify the recovery data for “${path}”. Its checkpoints remain in “${partsName}”.`);
+      }
+      return result;
     },
     finish(finishOptions = {}) {
       return finished ??= (async () => {
@@ -266,30 +410,21 @@ export function createFolderTrackWriter(
           pieces.push(skip ? part.slice(skip) : part);
           skip = 0;
         }
-        let handle: TakeFileHandle | undefined;
-        let writable: TakeFileWritable | undefined;
         let file: Blob;
-        let invalidFinalSize = false;
         try {
-          if (await entryExists(directory, fileName)) throw new Error('A file with this name already exists.');
-          handle = await directory.getFileHandle(fileName, { create: true });
-          writable = await handle.createWritable({ keepExistingData: false });
-          for (const batch of stitchBatches(pieces)) await writable.write(batch);
-          await writable.close();
-          file = await handle.getFile();
-          if (file.size !== expected) {
-            invalidFinalSize = true;
-            throw new Error(`File size check failed (${file.size} of ${expected} bytes).`);
+          const hashes = finishOptions.originalHashes ?? await hashesForPieces(pieces, verified);
+          await finishOptions.beforeFinalWrite?.(hashes);
+          const staged = await progressive.finish(expected, hashes, header);
+          if (staged) file = staged;
+          else {
+            if (await entryExists(directory, fileName)) throw new Error('A file with this name already exists.');
+            ({ file } = await writeVerifiedTrackFile(directory, fileName, pieces, hashes));
           }
         } catch (error) {
-          try { await writable?.abort?.(error); } catch { /* Keep the original failure. */ }
-          if (handle) {
-            try {
-              // A failed staged write can leave an empty placeholder behind.
-              if (invalidFinalSize || (await handle.getFile()).size === 0) await directory.removeEntry?.(fileName);
-            } catch { /* Preserve the recovery parts if the folder is inaccessible. */ }
-          }
-          throw new Error(`Could not finish “${path}”. Its parts remain in “${partsName}”. ${error instanceof Error ? error.message : ''}`.trim(), { cause: error });
+          await progressive.discard();
+          const message = `Could not finish “${path}”. Its parts remain in “${partsName}”. ${error instanceof Error ? error.message : ''}`.trim();
+          if (error instanceof FolderRecordingIntegrityError) throw new FolderRecordingIntegrityError(message, error.originalHashes);
+          throw new Error(message, { cause: error });
         }
         if (committed.length) {
           try { await directory.removeEntry?.(partsName, { recursive: true }); } catch { /* Parts are a harmless leftover. */ }
@@ -302,6 +437,7 @@ export function createFolderTrackWriter(
       pending = [];
       pendingSize = 0;
       await queue.catch(() => {});
+      await progressive.discard();
       try { await directory.removeEntry?.(partsName, { recursive: true }); } catch { /* Already gone. */ }
     },
   };
@@ -444,17 +580,18 @@ function createTakeFolder(studioName: string, takeName: string, directory: TakeD
         if (isNamedError(error, 'NotFoundError')) return null;
         throw error;
       }
-      try {
-        const existing = await (await participant.getFileHandle(file)).getFile();
-        // Never replace a completed recording or a different file.
-        if (existing.size || !participant.removeEntry) return null;
-        await participant.removeEntry(file);
-      } catch (error) {
-        if (isNamedError(error, 'TypeMismatchError')) return null;
-        if (!isNamedError(error, 'NotFoundError')) throw error;
-      }
       const parts = await readCommittedTakeParts(participant, file);
       if (!parts || parts.reduce((sum, part) => sum + part.size, 0) > available) return null;
+      try {
+        const existing = await (await participant.getFileHandle(file)).getFile();
+        // An empty target is recoverable only alongside the take's verified parts.
+        if (existing.size || !parts.length || !participant.removeEntry) return null;
+        await participant.removeEntry(file);
+      } catch (error) {
+        // A different tab may still own an exclusive unfinished writer.
+        if (isNamedError(error, 'TypeMismatchError') || isNamedError(error, 'NoModificationAllowedError')) return null;
+        if (!isNamedError(error, 'NotFoundError')) throw error;
+      }
       const reserved = reservedNames.get(name.toLowerCase()) || new Set<string>();
       reserved.add(file.toLowerCase());
       reservedNames.set(name.toLowerCase(), reserved);

@@ -19,6 +19,7 @@ import type { RecordingTrackMixSettings } from '../utils/recordingTrackMix.ts';
 import { buildEditedClipCaptions, createTranscriptEditDraft, editTranscriptWordRange, limitTranscriptKeepRanges, type TranscriptEditDraft } from '../utils/transcriptEditing.ts';
 import { CleanedVideoRender, type CleanedRenderTrack } from './CleanedVideoRender.tsx';
 import { RecordingTrackMix } from './RecordingTrackMix.tsx';
+import type { FinishedEdit } from '../utils/editReview.ts';
 
 const PAUSE_THRESHOLDS = [0.7, 1, 1.5, 2, 3];
 /** Decoding more than this in the browser risks running out of memory; the server export has no such limit. */
@@ -49,12 +50,14 @@ export function TranscriptCleanup({
   studioName,
   markers,
   editor,
+  onRendered,
 }: {
   words: TranscriptWord[];
   durationSeconds: number;
   source: { blob: Blob; label: string } | null;
   baseName: string;
   onDownload: (blob: Blob, fileName: string) => void;
+  onRendered?: (edit: FinishedEdit) => void;
   serverExport?: TranscriptCleanupServerExport | null;
   serverExportUnavailableReason?: string;
   /** Every recorded track of the take, for the edit list and the browser render. */
@@ -410,6 +413,7 @@ export function TranscriptCleanup({
       disabled={editDisabled || tooManyCuts}
       excerpt={Boolean(excerpt)}
       captions={editor ? { cues: captionCues, style: editor.captionStyle } : undefined}
+      onRendered={onRendered}
       onDownload={onDownload}
     />}
 
@@ -423,6 +427,7 @@ export function TranscriptCleanup({
       onChange={editor.mix.onChange}
       disabled={editDisabled || tooManyCuts}
       captions={{ cues: captionCues, style: editor.captionStyle }}
+      onRendered={onRendered}
       onDownload={onDownload}
     />}
 

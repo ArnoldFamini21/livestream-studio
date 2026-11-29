@@ -16,8 +16,13 @@ on:
         default: browser
         options:
           - browser
+          - browser-drain
+          - program-hardware-h264
+          - paced-h264
           - webcodecs
+          - webcodecs-owned
           - webcodecs-h264
+          - webcodecs-h264-opus
       recording_preflight_only:
         description: Run only the 35-second recording preflight
         type: boolean
@@ -70,6 +75,8 @@ jobs:
 
       - name: Build all workspaces
         run: npm run build
+        env:
+          VITE_RECORDING_ENCODER: browser
 
   browser:
     runs-on: ubuntu-24.04
@@ -78,6 +85,7 @@ jobs:
     env:
       PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/.cache/playwright
       E2E_ARTIFACT_DIR: ${{ github.workspace }}/output/e2e
+      VITE_RECORDING_ENCODER: webcodecs-h264-opus
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -117,6 +125,7 @@ jobs:
             output/e2e/*.txt
             output/e2e/*.json
             output/e2e/*.log
+            output/e2e/multitrack-mix.mp4
             output/e2e/client-errors/*.png
             output/e2e/client-errors/*.txt
             output/e2e/client-errors/*.json

@@ -1,16 +1,30 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import test from 'node:test';
+import { promisify } from 'node:util';
+import ffmpegStatic from 'ffmpeg-static';
 import JSZip from 'jszip';
 import { createStudio, startHarness } from './harness.mjs';
+import { reviewFinishedEdit } from './edit-review-workflow.mjs';
 
 const sessionId = 'test-editor-take';
 const fileId = sessionId + '-track-1';
 
+const run = promisify(execFile);
+const ffmpeg = process.env.FFMPEG_BIN || ffmpegStatic || 'ffmpeg';
+
+async function makeEditorPicture(filter) {
+  const { stdout } = await run(ffmpeg, ['-v', 'error', '-f', 'lavfi', '-i', filter, '-fps_mode', 'vfr',
+    '-c:v', 'libvpx', '-threads', '1', '-f', 'webm', 'pipe:1'], { encoding: 'buffer' });
+  return stdout.toString('base64');
+}
+
 async function seedMixTracks(page) {
-  await page.evaluate(async ({ sessionId, fileId }) => {
+  const cameraBytes = await makeEditorPicture('color=c=0xbd2820:s=160x120:r=20:d=3.2');
+  await page.evaluate(async ({ sessionId, fileId, cameraBytes }) => {
     const read = (request) => new Promise((resolve, reject) => {
       request.onsuccess = () => resolve(request.result);
       request.onerror = () => reject(request.error);
@@ -51,26 +65,7 @@ async function seedMixTracks(page) {
       };
       return { ...track, capture: stamp(track, delay) };
     };
-    const canvas = document.createElement('canvas');
-    canvas.width = 160;
-    canvas.height = 120;
-    const context = canvas.getContext('2d');
-    const stream = canvas.captureStream(20);
-    const recorder = new MediaRecorder(stream, { mimeType: 'video/webm;codecs=vp8' });
-    const chunks = [];
-    recorder.ondataavailable = (event) => chunks.push(event.data);
-    const stopped = new Promise((resolve) => recorder.addEventListener('stop', resolve, { once: true }));
-    recorder.start();
-    const started = performance.now();
-    while (performance.now() - started < 3200) {
-      context.fillStyle = '#bd2820';
-      context.fillRect(0, 0, canvas.width, canvas.height);
-      await new Promise((resolve) => setTimeout(resolve, 46));
-    }
-    recorder.stop();
-    await stopped;
-    stream.getTracks().forEach((track) => track.stop());
-    const picture = new Blob(chunks, { type: 'video/webm' });
+    const picture = new Blob([Uint8Array.from(atob(cameraBytes), char => char.charCodeAt(0))], { type: 'video/webm' });
     const camera = { id: 'guest-iso', label: 'Guest ISO', fileName: 'guest-iso.webm',
       kind: 'iso', type: picture.type, size: picture.size, blob: picture, sessionId };
     const transaction = db.transaction(['files', 'sessions'], 'readwrite');
@@ -90,34 +85,28 @@ async function seedMixTracks(page) {
       transaction.onerror = () => reject(transaction.error);
     });
     db.close();
-  }, { sessionId, fileId });
+  }, { sessionId, fileId, cameraBytes });
 }
 
-async function seedTake(page, durationSeconds = 3.5) {
-  return page.evaluate(async ({ sessionId, fileId, durationSeconds }) => {
-    const canvas = document.createElement('canvas');
-    canvas.width = 320;
-    canvas.height = 180;
-    const context = canvas.getContext('2d');
-    const stream = canvas.captureStream(20);
-    const track = stream.getVideoTracks()[0];
-    const recording = new MediaRecorder(stream, { mimeType: 'video/webm;codecs=vp8' });
-    const chunks = [];
-    recording.ondataavailable = (event) => chunks.push(event.data);
-    const finished = new Promise((resolve) => recording.addEventListener('stop', resolve, { once: true }));
-    recording.start();
-    const start = performance.now();
-    while (performance.now() - start < durationSeconds * 1000) {
-      const elapsed = performance.now() - start;
-      context.fillStyle = elapsed < 2200 ? '#102a57' : '#315426';
-      context.fillRect(0, 0, canvas.width, canvas.height);
-      await new Promise((resolve) => setTimeout(resolve, 46));
-    }
-    recording.stop();
-    await finished;
-    track.stop();
-    const blob = new Blob(chunks, { type: 'video/webm' });
-    const fileName = 'test-program.webm';
+async function seedTake(page, durationSeconds = 3.5, sparsePicture = false, withOpus = false) {
+  let filter = `color=c=0x102a57:s=320x180:r=20:d=${durationSeconds},drawbox=color=0x315426:t=fill:enable='gte(t,2.2)'`;
+  // Keep the green picture active across the 2.4 s camera cut without emitting a new frame until 3.05 s.
+  if (sparsePicture) filter += ",select='not(between(t,2.25,3.0))'";
+  let encoded;
+  if (withOpus) {
+    const { stdout } = await run(ffmpeg, ['-v', 'error', '-f', 'lavfi', '-i', filter,
+      '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000', '-t', String(durationSeconds),
+      '-c:v', 'libx264', '-profile:v', 'baseline', '-level:v', '3.0', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+      '-g', '20', '-threads', '1', '-c:a', 'libopus', '-b:a', '32k', '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
+      '-f', 'mp4', 'pipe:1'], { encoding: 'buffer' });
+    encoded = stdout.toString('base64');
+  } else {
+    encoded = await makeEditorPicture(filter);
+  }
+  return page.evaluate(async ({ sessionId, fileId, durationSeconds, encoded, withOpus }) => {
+    const type = withOpus ? 'video/mp4;codecs=avc1,opus' : 'video/webm';
+    const blob = new Blob([Uint8Array.from(atob(encoded), char => char.charCodeAt(0))], { type });
+    const fileName = withOpus ? 'test-program.mp4' : 'test-program.webm';
     const metadata = { id: fileId, label: 'Program', fileName, size: blob.size, type: blob.type, kind: 'program' };
     const open = indexedDB.open('livestream-studio-recording-library', 1);
     open.onupgradeneeded = () => {
@@ -140,19 +129,18 @@ async function seedTake(page, durationSeconds = 3.5) {
       tx.onerror = () => reject(tx.error);
     });
     db.close();
-    return { sourceSize: blob.size, digest: Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', await blob.arrayBuffer()))) };
-  }, { sessionId, fileId, durationSeconds });
+    return { fileName, sourceSize: blob.size, digest: Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', await blob.arrayBuffer()))) };
+  }, { sessionId, fileId, durationSeconds, encoded, withOpus });
 }
 
-async function seedEdit(page, sourceSize, durationSeconds = 3.5) {
-  return page.evaluate(async ({ sessionId, fileId, sourceSize, durationSeconds }) => {
+async function seedEdit(page, sourceSize, durationSeconds = 3.5, fileName = 'test-program.webm') {
+  return page.evaluate(async ({ sessionId, fileId, sourceSize, durationSeconds, fileName }) => {
     const db = await new Promise((resolve, reject) => {
       const open = indexedDB.open('livestream-studio-recording-library', 2);
       open.onsuccess = () => resolve(open.result);
       open.onerror = () => reject(open.error);
     });
     const tx = db.transaction('transcript-projects', 'readwrite');
-    const fileName = 'test-program.webm';
     tx.objectStore('transcript-projects').put({
       sourceId: fileId, sourceSize,
       transcript: {
@@ -174,10 +162,12 @@ async function seedEdit(page, sourceSize, durationSeconds = 3.5) {
       tx.onerror = () => reject(tx.error);
     });
     db.close();
-  }, { sessionId, fileId, sourceSize, durationSeconds });
+  }, { sessionId, fileId, sourceSize, durationSeconds, fileName });
 }
 
-test('edit a saved take by transcript and export a captioned excerpt without changing the source', { timeout: 75_000 }, async () => {
+for (const withOpus of [false, true]) test(
+  'edit a saved take by transcript and export a captioned excerpt from ' + (withOpus ? 'H.264/Opus MP4' : 'silent WebM'),
+  { timeout: 75_000 }, async t => {
   const harness = await startHarness();
   try {
     const browser = await harness.browser('transcript-editor', {
@@ -190,7 +180,18 @@ test('edit a saved take by transcript and export a captioned excerpt without cha
     const fixtureUrl = harness.url + '/editor-fixture';
     await seedPage.route(fixtureUrl, (route) => route.fulfill({ contentType: 'text/html', body: '<!doctype html><title>Recording fixture</title>' }));
     await seedPage.goto(fixtureUrl);
-    const { sourceSize, digest: originalDigest } = await seedTake(seedPage);
+    if (withOpus) {
+      const supported = await seedPage.evaluate(async () => {
+        if (!window.VideoDecoder || !window.AudioDecoder) return false;
+        const [video, audio] = await Promise.all([
+          VideoDecoder.isConfigSupported({ codec: 'avc1.42c01e', codedWidth: 320, codedHeight: 180 }),
+          AudioDecoder.isConfigSupported({ codec: 'opus', sampleRate: 48_000, numberOfChannels: 1 }),
+        ]);
+        return video.supported && audio.supported;
+      });
+      if (!supported) { t.skip('This browser cannot decode the H.264/Opus recording profile.'); return; }
+    }
+    const { fileName, sourceSize, digest: originalDigest } = await seedTake(seedPage, 3.5, false, withOpus);
     await seedPage.close();
     const { page } = await createStudio(browser, { url: harness.url, name: 'Transcript editor test' });
     await page.getByRole('button', { name: 'More tools', exact: true }).click();
@@ -199,7 +200,7 @@ test('edit a saved take by transcript and export a captioned excerpt without cha
     const openEditor = page.getByRole('button', { name: 'Edit transcript', exact: true });
     await openEditor.waitFor();
     // Opening the real library migrated the legacy database without touching the take.
-    await seedEdit(page, sourceSize);
+    await seedEdit(page, sourceSize, 3.5, fileName);
     await openEditor.click();
     const editor = page.getByRole('dialog', { name: 'Transcript editor' });
     const word = (name) => editor.getByRole('group', { name: 'Timed transcript' }).getByRole('button', { name, exact: true });
@@ -239,8 +240,19 @@ test('edit a saved take by transcript and export a captioned excerpt without cha
       throw new Error((await editor.getByRole('alert').allTextContents()).join(' ') || 'The edited clip was not downloaded.', { cause: error });
     });
     assert.match(download.suggestedFilename(), /_clip.*\.mp4$/);
-    const output = path.join(harness.artifactDir, 'captioned-excerpt.mp4');
+    const output = path.join(harness.artifactDir, withOpus ? 'captioned-opus-excerpt.mp4' : 'captioned-excerpt.mp4');
     await download.saveAs(output);
+    const { stdout: streams } = await run(process.env.FFPROBE_PATH || 'ffprobe', ['-v', 'error', '-select_streams', 'a',
+      '-show_entries', 'stream=codec_type', '-of', 'csv=p=0', output]);
+    assert.equal(streams.trim(), withOpus ? 'audio' : '');
+    if (withOpus) {
+      const { stdout: pcm } = await run(ffmpeg, ['-v', 'error', '-threads', '1', '-i', output,
+        '-map', '0:a:0', '-ac', '1', '-ar', '8000', '-f', 's16le', 'pipe:1'], { encoding: 'buffer' });
+      assert.ok(pcm.length > 8000, 'the excerpt must contain decoded audio after the cuts');
+      let energy = 0;
+      for (let i = 0; i < pcm.length; i += 2) energy += (pcm.readInt16LE(i) / 32768) ** 2;
+      assert.ok(Math.sqrt(energy / (pcm.length / 2)) > 0.02, 'the tone must survive the edit and MP4 export');
+    }
     const result = await page.evaluate(async ({ media, fileId }) => {
       const video = document.createElement('video');
       const url = URL.createObjectURL(new Blob([Uint8Array.from(atob(media), (char) => char.charCodeAt(0))], { type: 'video/mp4' }));
@@ -284,6 +296,7 @@ test('edit a saved take by transcript and export a captioned excerpt without cha
     assert.ok(result.duration > 0.95 && result.duration < 1.5, 'export includes the excerpt minus the full cut');
     assert.ok(result.captionPixels > 30, 'the caption is visibly rendered into the video frame');
     assert.deepEqual(result.digest, originalDigest, 'the original media remains byte-for-byte intact');
+    await reviewFinishedEdit(harness, browser, editor, await readFile(output), sessionId);
     assert.deepEqual(harness.pageErrors, []);
     assert.deepEqual(harness.cspViolations, []);
   } finally {
@@ -299,7 +312,7 @@ test('preview, save and download a speaker mix and camera cuts using recorded tr
     const fixtureUrl = harness.url + '/mix-fixture';
     await seedPage.route(fixtureUrl, (route) => route.fulfill({ contentType: 'text/html', body: '<!doctype html><title>Mix fixture</title>' }));
     await seedPage.goto(fixtureUrl);
-    const { sourceSize } = await seedTake(seedPage);
+    const { sourceSize } = await seedTake(seedPage, 3.5, true);
     await seedMixTracks(seedPage);
     await seedPage.close();
     const { page } = await createStudio(browser, { url: harness.url, name: 'Mix editor test' });
@@ -342,18 +355,6 @@ test('preview, save and download a speaker mix and camera cuts using recorded tr
     });
     const measured = await preview.evaluate(async (video) => {
       if (video.readyState < 1) await new Promise((resolve) => video.addEventListener('loadedmetadata', resolve, { once: true }));
-      const canvas = document.createElement('canvas');
-      canvas.width = video.videoWidth;
-      canvas.height = video.videoHeight;
-      const painter = canvas.getContext('2d');
-      const pixelAt = async (seconds) => {
-        const seeked = new Promise((resolve) => video.addEventListener('seeked', resolve, { once: true }));
-        video.currentTime = seconds;
-        await seeked;
-        painter.drawImage(video, 0, 0);
-        return Array.from(painter.getImageData(canvas.width / 2, canvas.height / 4, 1, 1).data).slice(0, 3);
-      };
-      const [before, middle, after] = [await pixelAt(0.45), await pixelAt(1.5), await pixelAt(2.8)];
       const bytes = await (await fetch(video.src)).arrayBuffer();
       const hash = [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))].map((byte) => byte.toString(16).padStart(2, '0')).join('');
       const context = new AudioContext({ sampleRate: 48_000 });
@@ -372,7 +373,7 @@ test('preview, save and download a speaker mix and camera cuts using recorded tr
           }
           return 2 * Math.hypot(sine, cosine) / samples;
         };
-        return { hash, before, middle, after, width: video.videoWidth, height: video.videoHeight,
+        return { hash, width: video.videoWidth, height: video.videoHeight,
           host: amplitude(440, 0.35), guest: amplitude(880, 1.45), early: amplitude(330, 0.35), late: amplitude(330, 1.45) };
       } finally {
         await context.close();
@@ -382,10 +383,6 @@ test('preview, save and download a speaker mix and camera cuts using recorded tr
     assert.ok(measured.guest < 0.025 && measured.early < 0.025, JSON.stringify(measured));
     assert.ok(measured.late > 0.105 && measured.late < 0.17, JSON.stringify(measured));
     assert.deepEqual([measured.width, measured.height], [320, 180]);
-    assert.ok(measured.before[2] > measured.before[0] * 2, JSON.stringify(measured));
-    assert.ok(measured.middle[0] > measured.middle[1] * 2, JSON.stringify(measured));
-    assert.ok(measured.after[1] > measured.after[0] + 20, JSON.stringify(measured));
-
     const downloaded = page.waitForEvent('download');
     await editor.getByRole('button', { name: 'Download mixed MP4', exact: true }).click();
     const exportFile = await downloaded;
@@ -393,6 +390,16 @@ test('preview, save and download a speaker mix and camera cuts using recorded tr
     const output = path.join(harness.artifactDir, 'multitrack-mix.mp4');
     await exportFile.saveAs(output);
     assert.equal(createHash('sha256').update(await readFile(output)).digest('hex'), measured.hash);
+    // Decode the exact preview/download bytes. A paused HTML video can still display the previous compositor frame after seeking.
+    const { stdout: pixels } = await run(ffmpeg, ['-v', 'error', '-threads', '1', '-i', output, '-an', '-vf',
+      "fps=20,select='eq(n,9)+eq(n,30)+eq(n,56)',crop=2:2:iw/2:ih/4,format=rgb24",
+      '-fps_mode', 'passthrough', '-threads', '1', '-frames:v', '3', '-f', 'rawvideo', 'pipe:1'], { encoding: 'buffer' });
+    assert.equal(pixels.length, 3 * 2 * 2 * 3);
+    const [before, middle, after] = [0, 12, 24].map(offset => [...pixels.subarray(offset, offset + 3)]);
+    const colors = JSON.stringify({ before, middle, after });
+    assert.ok(before[2] > before[0] * 2, colors);
+    assert.ok(middle[0] > middle[1] * 2, colors);
+    assert.ok(after[1] > after[0] + 20, colors);
     await hostGain.press('ArrowRight');
     assert.equal(await preview.count(), 0);
   } finally {
@@ -457,6 +464,57 @@ test('render and review multiple portrait highlights from a saved take', { timeo
     }));
     assert.ok(dimensions[0] > 0);
     assert.ok(Math.abs(dimensions[0] / dimensions[1] - 9 / 16) < 0.02);
+
+    // Exercise publishing with a local stand-in for Google sign-in and YouTube.
+    await page.evaluate(() => {
+      window.google = { accounts: { oauth2: { initTokenClient: options => ({
+        requestAccessToken: () => options.callback({ access_token: 'fixture-token', scope: options.scope, expires_in: 3600 }),
+      }) } } };
+    });
+    let uploads = 0;
+    let expectedBytes = 0;
+    const session = 'https://www.googleapis.com/upload/youtube/v3/videos?upload_id=clip-test';
+    await page.route('https://www.googleapis.com/youtube/v3/channels?**', route => route.fulfill({
+      json: { items: [{ id: 'fixture-channel', snippet: { title: 'Fixture channel', customUrl: '@fixtureClips' } }] },
+    }));
+    await page.route('https://www.googleapis.com/upload/youtube/v3/videos?**', async route => {
+      const req = route.request();
+      if (req.method() === 'POST') {
+        uploads++;
+        assert.equal(req.postDataJSON().snippet.title, 'Show highlight');
+        assert.equal(req.postDataJSON().status.privacyStatus, 'unlisted');
+        expectedBytes = Number(req.headers()['x-upload-content-length']);
+        return route.fulfill({ status: 200, headers: { Location: session, 'Access-Control-Expose-Headers': 'Location' } });
+      }
+      assert.equal(req.method(), 'PUT');
+      assert.equal(req.url(), session);
+      assert.ok(expectedBytes > 0);
+      const range = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(req.headers()['content-range']);
+      assert.ok(range);
+      const [, start, end, total] = range.map(Number);
+      assert.equal(total, expectedBytes);
+      assert.equal(req.postDataBuffer().length, end - start + 1);
+      if (end + 1 < expectedBytes) return route.fulfill({
+        status: 308, headers: { Range: 'bytes=0-' + end, 'Access-Control-Expose-Headers': 'Range' },
+      });
+      return route.fulfill({ status: 201, json: { id: 'published-clip', status: { privacyStatus: 'unlisted' } } });
+    });
+    const opening = batch.getByRole('listitem').filter({ hasText: 'Opening highlight' });
+    await opening.getByRole('button', { name: 'Publish to YouTube', exact: true }).click();
+    const publisher = opening.getByRole('region', { name: 'Publish Opening highlight to YouTube' });
+    await publisher.getByRole('button', { name: 'Choose channel' }).click();
+    await publisher.getByText('Fixture channel', { exact: true }).waitFor();
+    assert.equal(await publisher.getByRole('link', { name: '@fixtureClips' }).getAttribute('href'), 'https://www.youtube.com/channel/fixture-channel');
+    assert.equal(await publisher.getByLabel('Visibility').inputValue(), 'private');
+    await publisher.getByLabel('Title', { exact: true }).fill('Show highlight');
+    await publisher.getByLabel('Visibility').selectOption('unlisted');
+    assert.equal(uploads, 0, 'opening the form and choosing a channel must never publish');
+    await publisher.getByRole('button', { name: 'Publish to YouTube', exact: true }).click();
+    const link = opening.getByRole('link', { name: 'Open on YouTube' });
+    await link.waitFor();
+    assert.equal(await link.getAttribute('href'), 'https://www.youtube.com/watch?v=published-clip');
+    assert.equal(uploads, 1);
+
     const downloadPromise = page.waitForEvent('download');
     await batch.getByRole('button', { name: 'Download ready clips as ZIP', exact: true }).click();
     const download = await downloadPromise;

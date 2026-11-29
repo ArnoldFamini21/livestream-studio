@@ -302,7 +302,7 @@ await scenario('a 150 KB logo is shared by id: the guest sees it and the host ne
     });
 
     await scenario('on-screen chat shows a public guest message and never a backstage one', async () => {
-      await openStudioTool(host, /^Chat(?: · \S+ unread)?$/);
+      await host.getByRole('button', { name: /^Open chat/ }).click();
       const chat = host.locator('.studio-chat');
       await chat.getByRole('button', { name: 'Chat on screen: Off' }).click();
       await guest.getByRole('button', { name: /^Open chat/ }).click();

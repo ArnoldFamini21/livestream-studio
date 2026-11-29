@@ -1,3 +1,4 @@
+import type { PrimaryRecordingRecorder } from './primaryRecordingRecorder.ts';
 export type RecordingCaptureSourceKind = 'audio' | 'video' | 'screen' | 'program' | 'iso';
 
 export interface RecordingCaptureTrackSettings {
@@ -28,6 +29,15 @@ export interface RecordingCaptureEncoderMetadata {
   codec?: string;
   hardwareAcceleration?: 'no-preference' | 'prefer-hardware' | 'prefer-software';
   fallbackReason?: string;
+}
+
+/** A paced camera wraps the selected recorder. Read the pipeline from that
+ * recorder because the native and WebCodecs paths can both write MP4. */
+export function getStreamingCaptureEncoder(recorder: PrimaryRecordingRecorder): RecordingCaptureEncoderMetadata | undefined {
+  if (!('usesOwnedCameraFrames' in recorder)) return undefined;
+  return recorder.mimeType.startsWith('video/mp4')
+    ? { pipeline: 'webcodecs', container: 'mp4', codec: 'h264' }
+    : { pipeline: 'webcodecs', container: 'webm', codec: 'vp9' };
 }
 
 /**

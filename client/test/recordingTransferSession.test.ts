@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
+import { openGuestTrackSink } from '../src/utils/recordingTakeChecklist.ts';
+import { openTakeFolder } from '../src/utils/recordingTakeFolder.ts';
+import { MemoryDirectoryHandle, MemoryFileHandle } from './memoryDirectory.ts';
 import { createRecordingChunkStore } from '../src/utils/recordingChunkStore.ts';
 import {
   createTransferReceiver,
@@ -371,6 +374,75 @@ describe('peer-to-peer recording transfer', () => {
   const controlMessages = (channel: FakeChannel) => channel.sent
     .map((message) => typeof message === 'string' ? parseControlMessage(message) : null)
     .filter((message): message is NonNullable<typeof message> => Boolean(message));
+
+  for (const [fault, title] of [
+    ['changed', 'replays the guest original once when a previously verified host checkpoint changes'],
+    ['unreadable', 'recovers from a previously verified host checkpoint that can no longer be read'],
+    ['changed-guest', 'rejects a changed replay and preserves the original checksums across host recovery'],
+  ]) {
+    it(title, async t => {
+      const root = new MemoryDirectoryHandle('SSD');
+      const folder = await openTakeFolder(root, { studioName: 'Studio', startedAt: new Date(2026, 10, 29) });
+      const original = bytes(2_400, 17);
+      const guestOriginal = original.slice();
+      const source = growingTrack('guest-audio-repair', guestOriginal);
+      source.finish();
+
+      const getFile = MemoryFileHandle.prototype.getFile;
+      let injected = false;
+      t.mock.method(MemoryFileHandle.prototype, 'getFile', async function(this: MemoryFileHandle) {
+        const file = await getFile.call(this);
+        if (injected || !file.size || this.name !== '000001.part') return file;
+        injected = true;
+        // The first read validates the just-closed checkpoint. Later reads of that
+        // same stored File silently lose a byte's value without changing its length.
+        const read = file.arrayBuffer.bind(file);
+        let reads = 0;
+        file.arrayBuffer = async () => {
+          const buffer = await read();
+          if (++reads > 1) {
+            new Uint8Array(buffer)[100] ^= 0xff;
+            if (fault === 'unreadable') throw new DOMException('Checkpoint snapshot is unavailable', 'NotReadableError');
+            if (fault === 'changed-guest') guestOriginal[100] = 0;
+          }
+          return buffer;
+        };
+        return file;
+      });
+
+      const registry = new HostTransferRegistry(({ participantId, participantName, track }) =>
+        openGuestTrackSink(folder, participantId, participantName, track));
+      const { guest, host } = channelPair();
+      const receiver = createTransferReceiver({ channel: host, participantId: 'maria', registry });
+      const successes: string[] = [];
+      const failures: string[] = [];
+      const sender = createTransferSender({ channel: guest, participantName: 'Maria', getTracks: () => [source], pollMs: 10,
+        onDelivered: id => successes.push(id), onFailed: (_id, message) => failures.push(message) });
+      t.after(() => { sender.close(); receiver.close(); });
+      await until(() => successes.length + failures.length > 0);
+      const control = controlMessages(host);
+      assert.equal(control.filter(m => m.t === 'resume' && m.offset === 0).length, 2, 'initial transfer and one full replay');
+      const saved = registry.tracks.get(source.id)!;
+      assert.ok(root.list().some(path => path.endsWith('Maria audio.webm.parts/000001.part')), 'original checkpoints retained');
+      if (fault !== 'changed-guest') {
+        assert.equal(saved.status, 'complete');
+        assert.deepEqual(successes, [source.id]);
+        assert.deepEqual(new Uint8Array(await saved.file!.arrayBuffer()), original);
+        assert.ok(saved.path!.endsWith('Maria audio 2.webm'));
+      } else {
+        assert.equal(saved.status, 'failed');
+        assert.deepEqual(successes, []);
+        assert.match(failures[0], /did not match after a retry/);
+        assert.equal(control.filter(m => m.t === 'done' && m.ok).length, 0);
+        assert.ok(root.list().some(path => path.endsWith('Maria audio 2.webm.parts/000001.part')));
+        const reopened = await openGuestTrackSink(folder, 'maria', 'Maria', { ...saved.announcement, totalBytes: original.length });
+        assert.equal(reopened.accepted(), 0, 'a later recovery cannot trust the failed replacement as an original');
+        await reopened.write(original);
+        const corrected = await reopened.finish({ totalBytes: original.length });
+        assert.deepEqual(new Uint8Array(await corrected.file!.arrayBuffer()), original);
+      }
+    });
+  }
 
   it('writes a failed track into a fresh file when the guest reconnects', async () => {
     const memory = memorySink();

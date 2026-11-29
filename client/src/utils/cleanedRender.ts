@@ -1,7 +1,7 @@
 import { drawClipCaption, type ClipCaptionCue, type ClipCaptionStyle } from './clipCaptions.ts';
 import type { EditSegment } from './editListExport.ts';
 import {
-  KeepRangeMapper,
+  mapVideoFrames,
   applyEdgeFades,
   chooseRenderVideoBitrate,
   computeRenderProgress,
@@ -15,7 +15,7 @@ import { MIX_SAMPLE_RATE, mixRecordingAudio, type MixPictureRun, type RecordingM
 /**
  * Renders a cleaned track or multitrack edit to MP4 entirely in this browser.
  *
- *   WebM/Matroska (BlobSource reads the file in pieces, so a long recording
+ *   MP4 or WebM/Matroska (BlobSource reads the file in pieces, so a long recording
  *   on the SSD is never loaded into memory)
  *   -> VideoDecoder / AudioDecoder (WebCodecs, via mediabunny)
  *   -> frames outside the kept ranges are dropped, kept ones re-timed
@@ -101,6 +101,9 @@ export async function renderCleanedTrack(input: CleanedRenderInput): Promise<Cle
     if (videoTrack && !decodableVideo) {
       throw new Error(`This browser cannot decode the ${videoTrack.codec || 'video'} picture of ${input.label}.`);
     }
+    if (audioTrack && !decodableAudio) {
+      throw new Error(`This browser cannot decode the ${audioTrack.codec || 'recorded'} audio in ${input.label}.`);
+    }
     if (input.audioMix && !decodableVideo) throw new Error(`${input.label} has no decodable picture. Choose another track.`);
     if (!decodableVideo && !decodableAudio) throw new Error(`${input.label} has no picture or sound this browser can decode.`);
 
@@ -145,12 +148,9 @@ export async function renderCleanedTrack(input: CleanedRenderInput): Promise<Cle
       const numberOfChannels = decodableAudio ? await decodableAudio.getNumberOfChannels() : 1;
       const sampleRate = decodableAudio ? await decodableAudio.getSampleRate() : MIX_SAMPLE_RATE;
       audioCodec = await mb.getFirstEncodableAudioCodec([...AUDIO_CODEC_PREFERENCE], { numberOfChannels, sampleRate, bitrate: AUDIO_BITRATE });
-      if (audioCodec) {
-        audioSource = new mb.AudioSampleSource({ codec: audioCodec as (typeof AUDIO_CODEC_PREFERENCE)[number], bitrate: AUDIO_BITRATE });
-        output.addAudioTrack(audioSource);
-      } else if (input.audioMix || !videoSource) {
-        throw new Error('This browser has no audio encoder for MP4 (AAC or Opus).');
-      }
+      if (!audioCodec) throw new Error('This browser has no audio encoder for MP4 (AAC or Opus).');
+      audioSource = new mb.AudioSampleSource({ codec: audioCodec as (typeof AUDIO_CODEC_PREFERENCE)[number], bitrate: AUDIO_BITRATE });
+      output.addAudioTrack(audioSource);
     }
 
     await output.start();
@@ -180,55 +180,47 @@ export async function renderCleanedTrack(input: CleanedRenderInput): Promise<Cle
           const origin = camera === media ? firstTimestamp : await camera.getFirstTimestamp().catch(() => 0);
           const first = run.segments[0].sourceStart;
           const last = run.segments[run.segments.length - 1].sourceEnd;
+          let coveredEnd: number | undefined;
           if (input.pictureRuns) {
             // Capture and transcript endpoints may differ by one recorded frame.
             const tolerance = 0.12;
             const pictureStart = await track.getFirstTimestamp() - origin;
             const pictureEnd = await track.computeDuration() - origin;
+            coveredEnd = Math.min(last, pictureEnd);
             if (first < pictureStart - tolerance || last > pictureEnd + tolerance) {
               throw new Error(`${run.picture.label} does not cover its assigned camera range. Adjust the camera cuts or choose another track.`);
             }
           }
           const sink = new mb.VideoSampleSink(track);
-          const mapper = new KeepRangeMapper(run.segments);
+          const samples = sink.samples(origin + Math.max(0, first), origin + last);
           let wroteVideo = false;
-          for await (const sample of sink.samples(origin + Math.max(0, first), origin + last)) {
-            try {
-              throwIfCancelled(signal);
-              const sourceTime = sample.timestamp - origin;
-              const outputTime = mapper.map(sourceTime);
-              if (outputTime === null) {
-                if (mapper.done) break;
-                continue;
-              }
-              if (captionContext) {
-                const { canvas } = captionContext;
-                captionContext.clearRect(0, 0, canvas.width, canvas.height);
-                sample.drawWithFit(captionContext, { fit: 'contain' });
-                if (captions) {
-                  while (captions.cues[cueIndex]?.end <= outputTime) cueIndex += 1;
-                  const cue = captions.cues[cueIndex];
-                  if (cue && cue.start <= outputTime) {
-                    drawClipCaption(captionContext, [cue], outputTime, captions.style, canvas.width, canvas.height);
-                  }
+          for await (const { sample, timestamp, duration } of mapVideoFrames(samples, origin, run.segments, coveredEnd)) {
+            throwIfCancelled(signal);
+            if (captionContext) {
+              const { canvas } = captionContext;
+              captionContext.clearRect(0, 0, canvas.width, canvas.height);
+              sample.drawWithFit(captionContext, { fit: 'contain' });
+              if (captions) {
+                while (captions.cues[cueIndex]?.end <= timestamp) cueIndex += 1;
+                const cue = captions.cues[cueIndex];
+                if (cue && cue.start <= timestamp) {
+                  drawClipCaption(captionContext, [cue], timestamp, captions.style, canvas.width, canvas.height);
                 }
-                const duration = input.pictureRuns ? mapper.clipDuration(sourceTime, sample.duration || 1 / 30) : sample.duration;
-                const frame = new mb.VideoSample(canvas, { timestamp: outputTime, duration });
-                try {
-                  await videoSource.add(frame);
-                } finally {
-                  frame.close();
-                }
-              } else {
-                sample.setTimestamp(outputTime);
-                await videoSource.add(sample);
               }
-              wroteVideo = true;
-              videoSeconds = outputTime;
-              report();
-            } finally {
-              sample.close();
+              const frame = new mb.VideoSample(canvas, { timestamp, duration });
+              try {
+                await videoSource.add(frame);
+              } finally {
+                frame.close();
+              }
+            } else {
+              sample.setTimestamp(timestamp);
+              sample.setDuration(duration);
+              await videoSource.add(sample);
             }
+            wroteVideo = true;
+            videoSeconds = timestamp;
+            report();
           }
           if (input.audioMix && !wroteVideo) throw new Error(`${run.picture.label} has no footage in its edited range. Choose another track.`);
         } finally {

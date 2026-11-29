@@ -18,8 +18,9 @@ import {
   type ProgressiveUploadState,
 } from '../utils/progressiveRecordingUpload.ts';
 import type { LocalProgressiveUploadConfig } from './useLocalRecording.ts';
+import { RECORDING_INTERRUPTED_MESSAGE } from '../utils/studioRecordingStatus.ts';
 import { timelineNow } from '../utils/recordingTakeManifest.ts';
-import type { PrimaryRecordingRecorder } from '../utils/primaryRecordingRecorder.ts';
+import { stopPrimaryRecording, type PrimaryRecordingRecorder } from '../utils/primaryRecordingRecorder.ts';
 
 export const PROGRAM_VIDEO_BITS_PER_SECOND = 20_000_000;
 export const PROGRAM_AUDIO_BITS_PER_SECOND = 256_000;
@@ -101,7 +102,7 @@ export function useRecording(roomName = 'Studio') {
 
   const getElapsedSeconds = useCallback(() => {
     if (!startTimeRef.current) return 0;
-    const endTime = pausedAtRef.current || Date.now();
+    const endTime = pausedAtRef.current ?? timelineNow();
     return Math.max(0, Math.floor((endTime - startTimeRef.current - accumulatedPausedMsRef.current) / 1000));
   }, []);
 
@@ -190,7 +191,7 @@ export function useRecording(roomName = 'Studio') {
         // Attach immediately: recorder errors can stop capture before the user
         // presses Stop. The final data event is delivered before this handler.
         recorder.onstop = () => { void chunkStore.finish(recorder.mimeType).then(resolveFinished, rejectFinished); };
-        recorder.onerror = () => setStorageWarning('A recording track was interrupted. Stop and save the available footage.');
+        recorder.onerror = () => setStorageWarning(RECORDING_INTERRUPTED_MESSAGE);
         const track: RecordingTrack = { participantId: id, name, kind, recorder, chunkStore, finished, cleanup };
         void finished.catch(() => {}); // stopRecording reports failures to its caller.
         tracksRef.current.set(id, track);
@@ -204,6 +205,7 @@ export function useRecording(roomName = 'Studio') {
           cleanupTrack(track);
           continue;
         }
+        if (tracksRef.current.size === 1) startTimeRef.current = startedAtMs;
         options?.onCaptureStarted?.(id, startedAtMs);
       }
 
@@ -211,7 +213,7 @@ export function useRecording(roomName = 'Studio') {
         return false;
       }
 
-      startTimeRef.current = Date.now();
+
       pausedAtRef.current = null;
       accumulatedPausedMsRef.current = 0;
       timerRef.current = setInterval(() => {
@@ -252,7 +254,7 @@ export function useRecording(roomName = 'Studio') {
     }
 
     if (!pausedAny) return;
-    pausedAtRef.current = Date.now();
+    pausedAtRef.current = timelineNow();
     setRecordingTime(getElapsedSeconds());
     setIsPaused(true);
   }, [getElapsedSeconds, isPaused, isRecording]);
@@ -274,7 +276,7 @@ export function useRecording(roomName = 'Studio') {
     if (!resumedAny) return;
     const pausedAt = pausedAtRef.current;
     if (pausedAt !== null) {
-      accumulatedPausedMsRef.current += Date.now() - pausedAt;
+      accumulatedPausedMsRef.current += timelineNow() - pausedAt;
     }
     pausedAtRef.current = null;
     setRecordingTime(getElapsedSeconds());
@@ -295,9 +297,11 @@ export function useRecording(roomName = 'Studio') {
     stopPromiseRef.current = (async () => {
       try {
         const results = await Promise.all(tracks.map(async ([id, track]) => {
-          if (track.recorder.state !== 'inactive') {
-            try { track.recorder.stop(); }
-            catch { return [id, { name: track.name, kind: track.kind, durationSeconds, blob: await track.chunkStore.finish(track.recorder.mimeType) }] as const; }
+          try {
+            const drain = stopPrimaryRecording(track.recorder, track.kind === 'program');
+            if (drain) await drain;
+          } catch {
+            return [id, { name: track.name, kind: track.kind, durationSeconds, blob: await track.chunkStore.finish(track.recorder.mimeType) }] as const;
           }
           const blob = await track.finished;
           return [id, { name: track.name, kind: track.kind, durationSeconds, blob }] as const;

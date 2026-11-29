@@ -28,14 +28,19 @@ const PREFERENCES_KEY = 'studio-recording-destination-preferences';
 export interface RecordingDestinationPreferences {
   losslessAudio: boolean;
   cloudUpload: boolean;
+  offerGuestBackup: boolean;
 }
 
-function readPreferences(): RecordingDestinationPreferences {
+export function readRecordingDestinationPreferences(): RecordingDestinationPreferences {
   try {
     const value = JSON.parse(localStorage.getItem(PREFERENCES_KEY) || '{}');
-    return { losslessAudio: value.losslessAudio === true, cloudUpload: value.cloudUpload === true };
+    return {
+      losslessAudio: value.losslessAudio === true,
+      cloudUpload: value.cloudUpload === true,
+      offerGuestBackup: value.offerGuestBackup !== false,
+    };
   } catch {
-    return { losslessAudio: false, cloudUpload: false };
+    return { losslessAudio: false, cloudUpload: false, offerGuestBackup: true };
   }
 }
 
@@ -64,7 +69,7 @@ export function useRecordingDestination(studioName: string, roomId?: string | nu
   const [status, setStatus] = useState<RecordingFolderStatus>(supported ? 'none' : 'unsupported');
   const [error, setError] = useState<string | null>(null);
   const [persistence, setPersistence] = useState<PersistentStorageResult | null>(null);
-  const [preferences, setPreferencesState] = useState<RecordingDestinationPreferences>(readPreferences);
+  const [preferences, setPreferencesState] = useState<RecordingDestinationPreferences>(readRecordingDestinationPreferences);
   const takesRef = useRef(new Map<string, TakeState>());
   const openingRef = useRef(new Map<string, Promise<TakeFolder>>());
   const [takeManifests, setTakeManifests] = useState<TakeManifest[]>([]);

@@ -92,6 +92,7 @@ export default function FinishRecordingUpload() {
           <button type="button" className="workspace-secondary" onClick={() => controller.current?.abort()}>Pause upload</button>
         </> : ready > 0 ? <>
           <p>{ready} {ready === 1 ? 'track is' : 'tracks are'} ready to send to your host.</p>
+          <p>Your host can download this private backup until {new Date(grant.expiresAt).toLocaleDateString()}.</p>
           <button type="button" className="workspace-secondary" disabled={Boolean(working)} onClick={() => void finish(take)}>Finish upload</button>
         </> : verified > 0 ? <p role="status">{verified} {verified === 1 ? 'track' : 'tracks'} verified.</p>
           : <p>No completed tracks were found. If you recorded on another device, open this page there.</p>}

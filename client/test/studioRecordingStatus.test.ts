@@ -2,10 +2,21 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
   formatStudioRecordingDuration,
+  getRecordingNotice,
+  RECORDING_INTERRUPTED_MESSAGE,
   getStudioRecordingStatus,
 } from '../src/utils/studioRecordingStatus.ts';
 
 describe('studio recording status', () => {
+  it('keeps a stopped track visible and gives the person at that seat an available action', () => {
+    const warnings = ['The save folder changed.', RECORDING_INTERRUPTED_MESSAGE, null];
+    assert.equal(getRecordingNotice(warnings, true)?.type, 'error');
+    assert.match(getRecordingNotice(warnings, true)?.message || '', /Stop and save this take/);
+    assert.match(getRecordingNotice(warnings, false)?.message || '', /Tell the host/);
+    assert.deepEqual(getRecordingNotice([null, warnings[0]], false), { type: 'warning', message: warnings[0] });
+    assert.equal(getRecordingNotice([null, null], false), null);
+  });
+
   it('formats elapsed recording time for header badges', () => {
     assert.equal(formatStudioRecordingDuration(0), '0:00');
     assert.equal(formatStudioRecordingDuration(65), '1:05');

@@ -65,6 +65,7 @@ interface UseRecordingWorkflowOptions {
   /** Recording, live or on stage: keep the screen awake. */
   keepAwake: boolean;
   reviewOpen: boolean;
+  savingTakeId?: string | null;
   /** Guest: this page's recorder tracks that can be sent to the host. */
   getLocalTracks: () => TransferSourceTrack[];
   localTracksVersion: number;
@@ -199,9 +200,9 @@ export function useRecordingWorkflow(options: UseRecordingWorkflowOptions) {
     return [...destination.takeManifests]
       .sort((first, second) => second.startedAtMs - first.startedAtMs)
       .map(manifest => buildTakeChecklist(
-        manifest, byTake.get(manifest.takeId) ?? [], activeTakesRef.current.has(manifest.takeId), connected,
+        manifest, byTake.get(manifest.takeId) ?? [], activeTakesRef.current.has(manifest.takeId), connected, manifest.takeId === options.savingTakeId,
       ));
-  }, [destination.takeManifests, options.reviewOpen, transfer.registry, transfer.summaries]);
+  }, [destination.takeManifests, options.reviewOpen, options.savingTakeId, transfer.registry, transfer.summaries]);
   const retryableGuests = useMemo(() => new Set(
     [...options.participants.values()].filter(isTransferParticipant).map(participant => participant.id),
   ), [options.participants]);

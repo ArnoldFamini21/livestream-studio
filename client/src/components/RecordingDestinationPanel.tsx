@@ -1,17 +1,22 @@
-import { useState } from 'react';
-import type { TakeChecklist, TakeReceiptState } from '../utils/recordingTakeChecklist.ts';
+import { useEffect, useState } from 'react';
+import { takeReceiptSummary, type TakeChecklist, type TakeReceiptState } from '../utils/recordingTakeChecklist.ts';
 import type { ParticipantTransferSummary } from '../utils/recordingTransferSession.ts';
 import type { RecordingDestinationPreferences } from '../hooks/useRecordingDestination.ts';
 import type { RecordingFolderStatus } from '../utils/recordingFolderStore.ts';
 
+import { listPrivateRecoveryTakes, RECOVERY_CHANGED_EVENT, type PrivateRecoveryReference } from '../utils/recordingCloudRecovery.ts';
+import { getHostSession } from '../utils/hostSession.ts';
+import { PrivateRecordingBackups, PrivateRecordingTake } from './PrivateRecordingBackups.tsx';
+
 export interface RecordingDestinationPanelProps {
+  roomId?: string;
   status: RecordingFolderStatus;
   folderName: string | null;
   error: string | null;
   persisted: boolean | null;
   preferences: RecordingDestinationPreferences;
   cloudAvailable: boolean;
-  privateRecovery?: { selected: boolean; setSelected: (selected: boolean) => void };
+  privateRecoveryAvailable?: boolean;
   transfers: ParticipantTransferSummary[];
   checklists: TakeChecklist[];
   checklistError: string | null;
@@ -33,7 +38,19 @@ export function describeTransfer(summary: ParticipantTransferSummary): string {
 
 /** Where takes are recorded, plus live progress of guests' tracks arriving. */
 export function RecordingDestinationPanel(props: RecordingDestinationPanelProps) {
-  const { status, folderName, preferences } = props;
+  const { status, folderName, preferences, roomId } = props;
+  const [references, setReferences] = useState<PrivateRecoveryReference[]>([]);
+  useEffect(() => {
+    const refresh = () => setReferences(listPrivateRecoveryTakes().filter(take => take.roomId === roomId));
+    refresh();
+    window.addEventListener(RECOVERY_CHANGED_EVENT, refresh);
+    window.addEventListener('focus', refresh);
+    return () => {
+      window.removeEventListener(RECOVERY_CHANGED_EVENT, refresh);
+      window.removeEventListener('focus', refresh);
+    };
+  }, [roomId]);
+  const listedTakes = new Set(status === 'ready' ? props.checklists.map(take => take.id) : []);
   return (
     <section className="recording-folder-save" aria-label="Recording destination">
       <strong style={{ fontSize: 12 }}>Recording storage</strong>
@@ -102,18 +119,20 @@ export function RecordingDestinationPanel(props: RecordingDestinationPanelProps)
       {props.persisted === false && status !== 'ready' && (
         <p className="recording-folder-save-help">Download saved recordings to protect them if this device runs low on space.</p>
       )}
-      {props.privateRecovery && <label className="recording-private-backup-option">
-        <input type="checkbox" checked={props.privateRecovery.selected} disabled={props.disabled}
-          onChange={event => props.privateRecovery?.setSelected(event.target.checked)} />
-        <span>Private guest backup for next take<small>On-stage guests can upload from their device for seven days.</small></span>
+      {props.privateRecoveryAvailable && <label className="recording-private-backup-option">
+        <input type="checkbox" checked={preferences.offerGuestBackup} disabled={props.disabled}
+          onChange={event => props.onPreferencesChange({ offerGuestBackup: event.target.checked })} />
+        <span>Offer private guest backups<small>Guests choose whether to send their tracks. Backups expire after seven days.</small></span>
       </label>}
       {status === 'ready' && <RecordingTakeChecklists
         takes={props.checklists}
+        backups={references}
         error={props.checklistError}
         disabled={props.disabled}
         retryableGuests={props.retryableGuests}
         onRetry={props.onRetryGuestTake}
       />}
+      <PrivateRecordingBackups references={references.filter(take => !listedTakes.has(take.takeId))} />
       {props.error && <p role="alert" className="recording-folder-save-error">{props.error}</p>}
       {props.transfers.some(transfer => transfer.percent < 100 || transfer.failedTracks > 0) && (
         <ul style={{ listStyle: 'none', margin: '8px 0 0', padding: 0, fontSize: 11 }} aria-label="Guest track transfers">
@@ -133,12 +152,14 @@ export function RecordingDestinationPanel(props: RecordingDestinationPanelProps)
 
 const receiptLabels: Record<TakeReceiptState, string> = {
   recording: 'Recording',
+  saving: 'Saving to folder',
   transferring: 'Transferring',
   missing: 'Missing',
   verified: 'Saved to folder',
 };
 
-function RecordingTakeChecklists({ takes, error, disabled, retryableGuests, onRetry }: {
+function RecordingTakeChecklists({ takes, backups, error, disabled, retryableGuests, onRetry }: {
+  backups: PrivateRecoveryReference[];
   takes: TakeChecklist[];
   error: string | null;
   disabled?: boolean;
@@ -148,15 +169,22 @@ function RecordingTakeChecklists({ takes, error, disabled, retryableGuests, onRe
   const [selected, setSelected] = useState('');
   const [notice, setNotice] = useState<{ take: string; message: string } | null>(null);
   const take = takes.find(item => item.id === selected) ?? takes[0];
+  const backup = backups.find(reference => reference.takeId === take?.id);
+  const token = backup && getHostSession(backup.roomId)?.hostToken;
+  const [openedBackup, setOpenedBackup] = useState('');
+  const missingGuests = new Set<string>();
   const retries = new Map<string, string>();
   for (const row of take?.rows ?? []) {
     if (row.state === 'missing' && row.participantId && row.participantName && retryableGuests.has(row.participantId)) {
       retries.set(row.participantId, row.participantName);
+    } else if (row.state === 'missing' && row.participantName) {
+      missingGuests.add(row.participantName);
     }
   }
+  if (!take && !error) return null;
   return (
     <details className="recording-take-checklist">
-      <summary>Take checklist</summary>
+      <summary>{take ? takeReceiptSummary(take) : 'Take checklist'}</summary>
       {error && <p role="alert" className="recording-folder-save-error">{error}</p>}
       {!take && <p>Your folder has no saved takes for this studio yet.</p>}
       {take && <>
@@ -182,6 +210,13 @@ function RecordingTakeChecklists({ takes, error, disabled, retryableGuests, onRe
                 : 'The guest must be admitted to this studio before their tracks can be requested.' });
             }}>Request tracks from {name}</button>
         ))}
+        {missingGuests.size > 0 && <p>Ask {[...missingGuests].join(', ')} to rejoin from the browser used to record. Then request their tracks here.</p>}
+        {take.rows.some(row => row.state === 'missing' && !row.participantId) && <p>Check the recording browser’s library for interrupted recordings and the track’s parts in your recording folder.</p>}
+        {backup && token && <>
+          <button type="button" className="recording-folder-save-button" aria-expanded={openedBackup === take.id}
+            onClick={() => setOpenedBackup(openedBackup === take.id ? '' : take.id)}>View private guest backup</button>
+          {openedBackup === take.id && <PrivateRecordingTake reference={backup} hostToken={token} />}
+        </>}
         {notice?.take === take.id && <p role="status">{notice.message}</p>}
       </>}
     </details>

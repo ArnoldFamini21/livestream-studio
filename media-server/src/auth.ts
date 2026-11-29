@@ -14,10 +14,10 @@ import type {
   WatchGrantClaims,
 } from '@studio/shared';
 
-export function getLiveStreamTokenSecret(): string | null {
-  const secret = process.env.LIVE_STREAM_TOKEN_SECRET;
+export function getLiveStreamTokenSecret(env: NodeJS.ProcessEnv = process.env): string | null {
+  const secret = env.LIVE_STREAM_TOKEN_SECRET;
   if (secret && secret.length >= 32) return secret;
-  if (process.env.NODE_ENV !== 'production') return 'development-live-stream-token-secret';
+  if (env.NODE_ENV !== 'production') return 'development-live-stream-token-secret';
   return null;
 }
 
