@@ -162,16 +162,19 @@ test('streaming recorder reports the amount of unwritten mux data when it hits t
   await run.stopped;
 });
 
-test('H.264 records AVC and AAC into append-only, one-second MP4 fragments', { timeout: 5000 }, async (context) => {
-  const run = fixture(context, 'h264');
+for (const [profile, audio, mime] of [
+  ['h264', 'aac', 'video/mp4;codecs=avc1,mp4a.40.2'],
+  ['h264-opus', 'opus', 'video/mp4;codecs=avc1,opus'],
+] as const) test(`H.264 records ${audio} into append-only, one-second MP4 fragments`, { timeout: 5000 }, async (context) => {
+  const run = fixture(context, profile);
   run.recorder.start();
   await run.started;
-  assert.equal(run.recorder.mimeType, 'video/mp4;codecs=avc1,mp4a.40.2');
+  assert.equal(run.recorder.mimeType, mime);
   assert.deepEqual(run.getFormatOptions(), { fastStart: 'fragmented', minimumFragmentDuration: 1 });
   assert.equal(run.sources[0].options.codec, 'avc');
   assert.equal(run.sources[0].options.hardwareAcceleration, 'prefer-hardware');
   assert.equal(run.sources[0].captureOptions?.frameRate, null);
-  assert.equal(run.sources[1].options.codec, 'aac');
+  assert.equal(run.sources[1].options.codec, audio);
   run.recorder.stop();
   run.releaseDrain();
   await run.stopped;

@@ -1,4 +1,4 @@
-/** Measure decoded content sync in a real, single-host Studio take (requires a paced-h264 build). */
+/** Measure decoded content sync in a real, single-host Studio take (requires the selected H.264 build). */
 import assert from 'node:assert/strict';
 import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -6,7 +6,8 @@ import { analyzeRecordingCues, inspectCueAgreement, readRecordingCues } from './
 import { createStudio, eventually, startHarness } from './harness.mjs';
 
 const harness = await startHarness();
-const report = { passed: false };
+const streamingOpus = process.env.VITE_RECORDING_ENCODER === 'webcodecs-h264-opus';
+const report = { passed: false, profile: streamingOpus ? 'webcodecs-h264-opus' : 'paced-h264' };
 
 function installCueSource({ checkControls }) {
   if (!/^https?:$/.test(location.protocol)) return;
@@ -110,21 +111,24 @@ function installCueSource({ checkControls }) {
     for (const microphone of requested.getAudioTracks()) microphoneInputs.add(microphone.id);
     return requested;
   };
+  function observe(recorder, stream, pipeline) {
+    const track = stream.getVideoTracks()[0];
+    if (!track) return;
+    const { width, height, frameRate } = track.getSettings();
+    const row = {
+      width, height, frameRate, canvas: 'canvas' in track, mimeType: recorder.mimeType, started: false, pipeline,
+      deviceMicrophone: microphoneInputs.has(stream.getAudioTracks()[0]?.id), ownedCameraFrames: recorder.usesOwnedCameraFrames === true,
+    };
+    state.recorders.push(row);
+    recorder.addEventListener('start', () => { row.started = true; }, { once: true });
+  }
   window.MediaRecorder = class extends NativeRecorder {
     constructor(stream, options) {
       super(stream, options);
-      const track = stream.getVideoTracks()[0];
-      if (track) {
-        const { width, height, frameRate } = track.getSettings();
-        const row = {
-          width, height, frameRate, canvas: 'canvas' in track, mimeType: this.mimeType, started: false,
-          deviceMicrophone: microphoneInputs.has(stream.getAudioTracks()[0]?.id),
-        };
-        state.recorders.push(row);
-        this.addEventListener('start', () => { row.started = true; }, { once: true });
-      }
+      observe(this, stream, 'native');
     }
   };
+  window.addEventListener('studio-recording-recorder', ({ detail: { recorder, stream } }) => observe(recorder, stream, 'webcodecs'));
 }
 
 async function readFinishedTrack(expectedKind) {
@@ -175,9 +179,16 @@ try {
   await page.getByRole('button', { name: 'Stop recording', exact: true }).waitFor();
   await page.waitForFunction(() => window.__cueSource.recorders.filter(row => row.started).length >= 2, undefined, { polling: 100, timeout: 15000 });
   report.recorders = await page.evaluate(() => window.__cueSource.recorders);
-  assert.ok(report.recorders.some(record => record.started && record.canvas && record.deviceMicrophone
-    && record.width === 1280 && record.height === 720 && record.mimeType.includes('avc3')),
-  'Expected the paced 720p H.264 camera and its original device microphone.');
+  const camera = report.recorders.find(record => record.started && record.width === 1280 && record.height === 720);
+  const programRecorder = report.recorders.find(record => record.started && record.width === 1920 && record.height === 1080);
+  assert.ok(camera?.deviceMicrophone, 'Expected the 720p isolated camera with the original device microphone.');
+  if (streamingOpus) {
+    assert.ok(camera.ownedCameraFrames && !programRecorder?.ownedCameraFrames, 'Only isolated cameras should copy the source frames.');
+    assert.ok([camera, programRecorder].every(record => record?.pipeline === 'webcodecs' && /avc1,opus/i.test(record.mimeType)),
+      'Both saved pictures must come from the Studio H.264/Opus encoder.');
+  } else {
+    assert.ok(camera.canvas && camera.mimeType.includes('avc3'), 'Expected paced H.264 camera capture.');
+  }
   await page.evaluate(() => window.__cueSource.startCues());
   if (checkControls) {
     const after = (index, seconds) => page.waitForFunction(([i, s]) => window.__cueSource.after(i, s), [index, seconds], { polling: 25 });

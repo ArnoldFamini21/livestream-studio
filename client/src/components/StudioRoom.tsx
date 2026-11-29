@@ -60,7 +60,8 @@ import { SfuSocketSession } from '../utils/sfuSocket.ts';
 import { getSfuSessionParticipantId, mergeSfuMediaWithMeshFallback, shouldUseSeparateScreenShare, type SfuTransportStatus } from '../utils/sfuRuntime.ts';
 import { useVirtualBackground, type VirtualBackgroundConfig } from '../hooks/useVirtualBackground.ts';
 import { PROGRAM_AUDIO_BITS_PER_SECOND, PROGRAM_VIDEO_BITS_PER_SECOND, useRecording, type RecordingStreamInput } from '../hooks/useRecording.ts';
-import { prepareProgramHardwareRecorder, preparePrimaryRecordingRecorder, usePacedCameraRecording, useProgramHardwareRecording, useStreamingPrimaryRecording } from '../utils/primaryRecordingRecorder.ts';
+import { prepareProgramHardwareRecorder, preparePrimaryRecordingRecorder, useFlushableOpusRecording, usePacedCameraRecording, useProgramHardwareRecording, useStreamingPrimaryRecording } from '../utils/primaryRecordingRecorder.ts';
+import { warmRecordingH264Encoder } from '../utils/warmRecordingH264Encoder.ts';
 import { useScreenShare } from '../hooks/useScreenShare.ts';
 import { useLocalRecording, type LocalRecordingSource } from '../hooks/useLocalRecording.ts';
 import { useRecordingWorkflow } from '../hooks/useRecordingWorkflow.ts';
@@ -1419,7 +1420,12 @@ export function StudioRoom() {
     updateAudioProcessing,
     updateVideoQuality,
     onAudioOutputDeviceChange,
-  } = useMediaDevices(cameraOnly, usePacedCameraRecording ? broadcastAudioBus.getContext : undefined);
+  } = useMediaDevices(cameraOnly, usePacedCameraRecording || useFlushableOpusRecording ? broadcastAudioBus.getContext : undefined);
+  useEffect(() => {
+    if (useFlushableOpusRecording && rawLocalStream?.getVideoTracks().some(track => track.readyState === 'live')) {
+      void warmRecordingH264Encoder();
+    }
+  }, [rawLocalStream]);
 
   // Virtual webcam background (Zoom-style). Off by default; persists across sessions.
   const [vbConfig, setVbConfig] = useState<VirtualBackgroundConfig>(() => {

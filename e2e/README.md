@@ -64,7 +64,11 @@ content sync separately.
 
 By default each seat runs in its own Chromium process with a separate profile.
 Set `SOAK_SHARED_BROWSER=1` to use three isolated contexts in one browser when
-comparing contention on a single machine. The report records this setting.
+comparing contention on a single machine. Add `SOAK_DISTINCT_CAMERAS=1` to
+give each seat its own Chromium camera. Studio selects `fake_device_0` for
+the host and `fake_device_1` and `fake_device_2` for the two guests in prejoin.
+The report verifies each live recording source against its selected device
+label, 1280×720 dimensions and 30 fps. All recording checks still apply.
 Set `SOAK_CAMERA_Y4M` to an existing progressive 1280×720, 30 fps I420 Y4M
 file for a short comparison with Chromium’s generated camera animation.
 The browser loops its frames through the native camera capture device. Each
@@ -94,6 +98,13 @@ absolute offset and the change in offset must each stay below 40 ms.
 that the audio drops out during mute and both tracks omit the paused cue.
 The original source times, straight-through control, both saved recordings
 and cue results are saved under `E2E_ARTIFACT_DIR`.
+
+To qualify a fragmented MP4 with H.264 video and Opus audio, use
+`VITE_RECORDING_ENCODER=webcodecs-h264-opus` for the client build and soak.
+This profile copies camera frames before encoding, uses the device microphone
+for camera recordings, and flushes both encoders after Stop. The program keeps
+the Studio audio mix. The setup checks hardware H.264 output with a synthetic
+frame before accepting live input.
 
 The soak reports browser long tasks, full-canvas paint cadence, draw call time,
 chunk dispatch gaps, and pending writes and hashes. Each seat also samples the

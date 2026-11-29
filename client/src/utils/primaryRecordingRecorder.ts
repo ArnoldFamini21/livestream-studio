@@ -1,11 +1,14 @@
 import { VIDEO_WEBM_MEDIA_RECORDER_TYPES } from './recordingMimeTypes.ts';
+import { getOriginalRecordingMicrophone } from './audioEnhancement.ts';
 export { prepareProgramHardwareRecorder } from './programHardwareRecording.ts';
 import type { StreamingWebCodecsRecorder } from './streamingWebCodecsRecorder.ts';
 
 export type PrimaryRecordingRecorder = MediaRecorder | StreamingWebCodecsRecorder;
 
 const encoder = import.meta.env?.VITE_RECORDING_ENCODER;
-const profile = encoder === 'webcodecs-h264' ? 'h264' : encoder === 'webcodecs' || encoder === 'webcodecs-owned' ? 'vp9' : null;
+export const useFlushableOpusRecording = encoder === 'webcodecs-h264-opus';
+const profile = useFlushableOpusRecording ? 'h264-opus'
+  : encoder === 'webcodecs-h264' ? 'h264' : encoder === 'webcodecs' || encoder === 'webcodecs-owned' ? 'vp9' : null;
 export const useStreamingPrimaryRecording = profile !== null;
 /** Opt in to probing for H.264 program capture. */
 export const usePacedCameraRecording = encoder === 'paced-h264';
@@ -64,8 +67,13 @@ export async function preparePrimaryRecordingRecorder(
   if (!profile || stream.getVideoTracks().length !== 1 || stream.getAudioTracks().length !== 1) return null;
   try {
     const { prepareStreamingWebCodecsRecorder } = await import('./streamingWebCodecsRecorder.ts');
+    if (isCamera && useFlushableOpusRecording) {
+      const [audio] = stream.getAudioTracks();
+      const microphone = getOriginalRecordingMicrophone(audio);
+      if (microphone !== audio) stream = new MediaStream([...stream.getVideoTracks(), microphone]);
+    }
     const recorder = await prepareStreamingWebCodecsRecorder(stream, {
-      profile, videoBitsPerSecond, audioBitsPerSecond, copyCameraFrames: isCamera && encoder === 'webcodecs-owned',
+      profile, videoBitsPerSecond, audioBitsPerSecond, copyCameraFrames: isCamera && (encoder === 'webcodecs-owned' || useFlushableOpusRecording),
     });
     if (recorder) window.dispatchEvent(new CustomEvent('studio-recording-recorder', { detail: { recorder, stream } }));
     return recorder;

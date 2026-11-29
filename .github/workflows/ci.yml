@@ -22,6 +22,7 @@ on:
           - webcodecs
           - webcodecs-owned
           - webcodecs-h264
+          - webcodecs-h264-opus
       recording_preflight_only:
         description: Run only the 35-second recording preflight
         type: boolean

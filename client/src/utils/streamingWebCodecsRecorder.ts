@@ -1,5 +1,6 @@
 import type { MediaStreamAudioTrackSource, MediaStreamVideoTrackSource, Output, VideoEncodingConfig } from 'mediabunny';
 import { createRecordingOwnedVideoSource } from './recordingOwnedVideoSource.ts';
+import { warmRecordingH264Encoder } from './warmRecordingH264Encoder.ts';
 
 type Mediabunny = typeof import('mediabunny');
 type VideoTrack = ConstructorParameters<Mediabunny['MediaStreamVideoTrackSource']>[0];
@@ -8,6 +9,7 @@ type AudioTrack = ConstructorParameters<Mediabunny['MediaStreamAudioTrackSource'
 const ENCODER_PROFILES = {
   vp9: { mimeType: 'video/webm;codecs=vp9,opus', video: 'vp9', audio: 'opus', hardwareAcceleration: 'no-preference' },
   h264: { mimeType: 'video/mp4;codecs=avc1,mp4a.40.2', video: 'avc', audio: 'aac', hardwareAcceleration: 'prefer-hardware' },
+  'h264-opus': { mimeType: 'video/mp4;codecs=avc1,opus', video: 'avc', audio: 'opus', hardwareAcceleration: 'prefer-hardware' },
 } as const;
 
 export type StreamingWebCodecsRecorderProfile = keyof typeof ENCODER_PROFILES;
@@ -45,13 +47,17 @@ export async function prepareStreamingWebCodecsRecorder(
     const profile = ENCODER_PROFILES[options.profile ?? 'vp9'];
     if (!profile) return null;
     const library = await import('mediabunny');
+    // A manually driven canvas reports zero even though it delivers real frames.
+    const probeFrameRate = options.profile === 'h264-opus' && frameRate === 0 ? undefined : frameRate;
     const [videoSupported, audioSupported] = await Promise.all([
       library.canEncodeVideo(profile.video, {
-        width, height, frameRate, bitrate: options.videoBitsPerSecond, latencyMode: 'realtime', hardwareAcceleration: profile.hardwareAcceleration,
+        width, height, frameRate: probeFrameRate, bitrate: options.videoBitsPerSecond, latencyMode: 'realtime', hardwareAcceleration: profile.hardwareAcceleration,
       }),
       library.canEncodeAudio(profile.audio, { sampleRate, numberOfChannels: channelCount, bitrate: options.audioBitsPerSecond }),
     ]);
-    return videoSupported && audioSupported ? new StreamingWebCodecsRecorder(stream, video as VideoTrack, audio as AudioTrack, options, library) : null;
+    if (!videoSupported || !audioSupported) return null;
+    if (options.profile === 'h264-opus' && !await warmRecordingH264Encoder()) return null;
+    return new StreamingWebCodecsRecorder(stream, video as VideoTrack, audio as AudioTrack, options, library);
   } catch {
     return null;
   }

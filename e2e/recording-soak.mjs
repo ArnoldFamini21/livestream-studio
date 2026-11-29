@@ -31,6 +31,9 @@ const traceSeats = process.env.SOAK_TRACE === "1";
 assert.ok(!traceSeats || requestedSeconds < 1200, "SOAK_TRACE requires a short SOAK_SECONDS and cannot qualify a release");
 const qualification = requestedSeconds >= 1200;
 const cameraFile = process.env.SOAK_CAMERA_Y4M;
+const distinctCameras = process.env.SOAK_DISTINCT_CAMERAS === "1";
+assert.ok(!distinctCameras || (shareBrowserProcess && !cameraFile), "Distinct cameras use Chromium's generated devices in one shared browser");
+const cameraLabel = index => distinctCameras ? `fake_device_${index}` : undefined;
 assert.ok(!cameraFile || !qualification, "SOAK_CAMERA_Y4M is a short capture-source comparison; use the normal camera for qualification");
 const cameraFixture = cameraFile ? await inspectSoakCameraFile(cameraFile) : null;
 const meshProbe = process.env.SOAK_MESH_PROBE || null;
@@ -50,13 +53,15 @@ const expectPacedCamera = process.env.VITE_RECORDING_ENCODER === "paced-h264";
 const expectProgramHardware = expectPacedCamera || process.env.VITE_RECORDING_ENCODER === "program-hardware-h264";
 const PROGRAM_HARDWARE_MIME = "video/mp4;codecs=avc3.640028,mp4a.40.2";
 assert.ok(!expectProgramHardware || (!programMimeType && !useVp8Fallback && !useH264Fallback), "The hardware program build requires the product's own MIME selection");
-const expectWebCodecsH264 = process.env.VITE_RECORDING_ENCODER === "webcodecs-h264";
-const expectOwnedCameraFrames = process.env.VITE_RECORDING_ENCODER === "webcodecs-owned";
+const expectWebCodecsOpus = process.env.VITE_RECORDING_ENCODER === "webcodecs-h264-opus";
+const expectWebCodecsH264 = expectWebCodecsOpus || process.env.VITE_RECORDING_ENCODER === "webcodecs-h264";
+const expectOwnedCameraFrames = expectWebCodecsOpus || process.env.VITE_RECORDING_ENCODER === "webcodecs-owned";
 const expectWebCodecs = expectWebCodecsH264 || expectOwnedCameraFrames || process.env.SOAK_EXPECT_WEBCODECS === "1" || process.env.VITE_RECORDING_ENCODER === "webcodecs";
 assert.ok(!expectWebCodecs || (!useVp8Fallback && !useH264Fallback), "Encoder comparisons require native MediaRecorder");
 assert.ok(!expectNativeDrain || (!useVp8Fallback && !useH264Fallback), "Native drain comparison requires the product codec selection");
 assert.ok(!browserLocal || (!expectNativeDrain && !expectWebCodecs && !useVp8Fallback && !useH264Fallback), "Browser-local diagnostics require the default native recorder");
-const encoderProfile = expectWebCodecsH264 ? "studio-webcodecs-h264"
+const encoderProfile = expectWebCodecsOpus ? "studio-webcodecs-h264-opus"
+  : expectWebCodecsH264 ? "studio-webcodecs-h264"
   : expectOwnedCameraFrames ? "studio-webcodecs-owned"
   : expectWebCodecs ? "studio-webcodecs"
   : expectNativeDrain ? "browser-drain"
@@ -65,7 +70,7 @@ const encoderProfile = expectWebCodecsH264 ? "studio-webcodecs-h264"
   : useVp8Fallback ? "vp8-fallback"
   : h264MimeType ? "h264-aac-fallback"
   : programMimeType ? `program-${programMimeType}` : "studio-default";
-const result = { qualification, shareBrowserProcess, captureDestination: browserLocal ? "browser-local" : "host-folder", requestedSeconds, cameraPreset: "720p", ...(cameraFixture ? { cameraFixture } : {}), encoderProfile, startedAt: new Date().toISOString(), passed: false, reconnect: null, tracks: [], errors: [] };
+const result = { qualification, shareBrowserProcess, distinctCameras, captureDestination: browserLocal ? "browser-local" : "host-folder", requestedSeconds, cameraPreset: "720p", ...(cameraFixture ? { cameraFixture } : {}), encoderProfile, startedAt: new Date().toISOString(), passed: false, reconnect: null, tracks: [], errors: [] };
 await mkdir(path.join(artifactDir, "received"), { recursive: true });
 const seatNames = ["Soak Host", "Soak Guest A", "Soak Guest B"];
 const pages = [];
@@ -395,6 +400,26 @@ function exportFolderFile(page, relative) {
   }, relative);
 }
 
+// When an exported copy differs, read the selected host file directly while
+// the browser profile is still open. This locates loss before or after download.
+async function inspectHostFile(page, relative, source) {
+  return page.evaluate(async ({ relative, chunks }) => {
+    let directory = await (await navigator.storage.getDirectory()).getDirectoryHandle("soak-recording-folder");
+    const parts = relative.split("/");
+    for (const part of parts.slice(0, -1)) directory = await directory.getDirectoryHandle(part);
+    const file = await (await directory.getFileHandle(parts.at(-1))).getFile();
+    let offset = 0;
+    for (const [index, expected] of chunks.entries()) {
+      const bytes = await file.slice(offset, offset + expected.bytes).arrayBuffer();
+      const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+      const sha256 = Array.from(hash, value => value.toString(16).padStart(2, "0")).join("");
+      if (sha256 !== expected.sha256) return { matches: false, index, offset, sha256, expected: expected.sha256 };
+      offset += expected.bytes;
+    }
+    return { matches: offset === file.size, bytes: file.size };
+  }, { relative, chunks: source.chunkChecksums });
+}
+
 // A folder timeout still fails the rehearsal. Compare complete checkpoint sets
 // with the recorder so a final-file failure can be diagnosed separately from capture.
 async function inspectUnfinishedTracks(page, entries, sources) {
@@ -473,10 +498,10 @@ function exportBrowserLocalFile(page, track) {
 }
 
 try {
-  harness = await startHarness({ artifactDir, shareBrowserProcess, cameraFile: cameraFixture?.path, ...(process.env.SOAK_DIST_DIR ? { distDir: process.env.SOAK_DIST_DIR } : {}) });
+  harness = await startHarness({ artifactDir, shareBrowserProcess, distinctCameras, cameraFile: cameraFixture?.path, ...(process.env.SOAK_DIST_DIR ? { distDir: process.env.SOAK_DIST_DIR } : {}) });
   const hostContext = await harness.browser("soak-host");
   await instrument(hostContext, seatNames[0], !browserLocal);
-  const { page: host, studioId } = await createStudio(hostContext, { url: harness.url, name: "Three-seat recording soak", hostName: seatNames[0] });
+  const { page: host, studioId } = await createStudio(hostContext, { url: harness.url, name: "Three-seat recording soak", hostName: seatNames[0], cameraLabel: cameraLabel(0) });
   pages.push(host);
   if (h264MimeType) {
     const supported = await host.evaluate(mimeType => MediaRecorder.isTypeSupported(mimeType), h264MimeType);
@@ -487,7 +512,7 @@ try {
     const context = await harness.browser(name.replaceAll(" ", "-"));
     await instrument(context, name);
     // On a single machine the third browser can take longer to open its devices.
-    const guest = await joinStudio(context, { url: harness.url, studioId, name, prejoinTimeout: 90_000 });
+    const guest = await joinStudio(context, { url: harness.url, studioId, name, prejoinTimeout: 90_000, cameraLabel: cameraLabel(pages.length) });
     pages.push(guest);
     await admitGuest(host, name);
     await stageGuest(host, name);
@@ -516,27 +541,33 @@ try {
   progressTimer = setInterval(() => console.log(JSON.stringify({ event: "recording-progress", elapsedSeconds: Math.round((Date.now() - captureStarted) / 1000), requestedSeconds })), 30_000);
   console.log(JSON.stringify({ event: "recording-started", qualification, captureDestination: result.captureDestination, requestedSeconds, artifactDir }));
 
-  if (cameraFixture) {
+  if (cameraFixture || distinctCameras) {
     result.cameraDevices = await Promise.all(pages.map(async (page, i) => ({
       participant: seatNames[i], source: await page.evaluate(inspectActiveSoakCamera),
     })));
     await saveResult();
     for (const { participant, source } of result.cameraDevices) {
-      assert.ok(source?.live && source.enumerated && source.width === cameraFixture.width && source.height === cameraFixture.height
-        && Math.abs(source.frameRate - cameraFixture.fps) < 0.1
-        && (source.label === cameraFixture.path || source.label === cameraFixture.name),
-      `${participant}'s recording must use the explicitly selected file-backed camera device`);
+      const expectedLabel = cameraLabel(seatNames.indexOf(participant));
+      const labelMatches = distinctCameras ? source?.label === expectedLabel
+        : [cameraFixture.path, cameraFixture.name].includes(source?.label);
+      assert.ok(source?.live && source.enumerated && source.width === 1280 && source.height === 720
+        && Math.abs(source.frameRate - 30) < 0.1 && labelMatches,
+      `${participant}'s recording must use the selected native 720p30 camera (${expectedLabel || cameraFixture.name}): ${JSON.stringify(source)}`);
     }
   }
   if (expectWebCodecs) {
-    const captures = await host.waitForFunction(() => {
-      const video = window.__soak.recorders.filter(row => row.kinds.includes("video") && row.started !== null);
-      if (video.length !== 2 || video.some(row => row.chunks < 2 || row.stopped !== null)) return null;
-      return video.map(({ mimeType, pipeline, usesOwnedCameraFrames, chunks }) => ({ mimeType, pipeline, usesOwnedCameraFrames, chunks }));
-    }, undefined, { timeout: 15_000, polling: 500 });
-    result.liveWebCodecsRecorders = await captures.jsonValue();
-    await captures.dispose();
-    assert.ok(result.liveWebCodecsRecorders.every(row => row.pipeline === "webcodecs"), "The host program and ISO must use the studio WebCodecs encoder");
+    const testPages = expectWebCodecsOpus ? pages : [host];
+    result.liveWebCodecsRecorders = (await Promise.all(testPages.map(async (page, index) => {
+      const captures = await page.waitForFunction(expectedCount => {
+        const video = window.__soak.recorders.filter(row => row.kinds.includes("video") && row.started !== null);
+        if (video.length !== expectedCount || video.some(row => row.chunks < 2 || row.stopped !== null)) return null;
+        return video.map(({ mimeType, pipeline, usesOwnedCameraFrames, chunks }) => ({ mimeType, pipeline, usesOwnedCameraFrames, chunks }));
+      }, index === 0 ? 2 : 1, { timeout: 15_000, polling: 500 });
+      const rows = await captures.jsonValue();
+      await captures.dispose();
+      return rows.map(row => ({ ...row, participant: seatNames[index] }));
+    }))).flat();
+    assert.ok(result.liveWebCodecsRecorders.every(row => row.pipeline === "webcodecs"), "The selected cameras and program must use the studio WebCodecs encoder");
     console.log(JSON.stringify({ event: "incremental-webcodecs-video-confirmed", tracks: result.liveWebCodecsRecorders }));
   }
 
@@ -682,6 +713,17 @@ try {
     resources: window.__captureResources,
   }), seatNames[index])));
   result.diagnostics = diagnostics;
+  // Chrome's capture counters distinguish missing camera frames from frames
+  // intentionally skipped by a sink. Collect them after Stop to avoid affecting capture.
+  result.browserFrameDrops = [];
+  for (const [index, page] of (shareBrowserProcess ? pages.slice(0, 1) : pages).entries()) {
+    const cdp = await page.context().newCDPSession(page);
+    try {
+      const { histograms } = await cdp.send("Browser.getHistograms", { query: "FrameDrop" });
+      result.browserFrameDrops.push({ participant: seatNames[index], histograms: histograms.filter(row => row.count > 0) });
+    } catch { /* Capture histograms are optional browser diagnostics. */ }
+    finally { await cdp.detach(); }
+  }
   if (expectNativeDrain) {
     const completed = diagnostics.flatMap(seat => seat.recorders.filter(row => row.stopped !== null));
     const video = completed.filter(row => row.kinds.includes("video"));
@@ -725,19 +767,35 @@ try {
         break;
       }
     }
-    // Preserve the other six files and their timing evidence if one checksum fails.
-    if (!matching) result.errors.push(`${track.label}: saved bytes differ from the original recorder chunks`);
+    let hostFileChecks;
+    if (!matching && !browserLocal && sources.length) {
+      hostFileChecks = [];
+      for (const source of sources) {
+        const check = await inspectHostFile(host, track.path, source);
+        hostFileChecks.push({ recorder: source.id, ...check });
+        if (!check.matches) continue;
+        // Keep the first copy for diagnosis and export again from verified storage.
+        await rename(file, file + ".first-export");
+        file = await exportFolderFile(host, track.path);
+        digest = await verifyRecordingChunks(createReadStream(file), source.chunkChecksums);
+        if (digest) matching = source;
+        break;
+      }
+    }
+    // Preserve the other files and their timing evidence if one checksum fails.
+    if (!matching) result.errors.push(`${track.label}: ${hostFileChecks?.some(check => check.matches)
+      ? "downloaded bytes differ from the verified host file" : "saved bytes differ from the original recorder chunks"}`);
     // Capture runs an extra half second to allow endpoint packet quantization;
     // every encoded stream still must cover the full requested duration.
     const evidence = {
-      ...track, file, sha256: digest,
+      ...track, file, sha256: digest, ...(hostFileChecks ? { hostFileChecks } : {}),
       source: matching ? { participant: matching.name, recorder: matching.id, pipeline: matching.pipeline, cameraSource: matching.cameraSource, usesOwnedCameraFrames: matching.usesOwnedCameraFrames, bytes: matching.bytes } : null,
     };
     try {
       const expectedVideoSize = track.origin === "program" ? { width: 1920, height: 1080 }
         : track.kind === "iso" ? { width: 1280, height: 720 } : undefined;
       evidence.metrics = await probeRecording(file, { minimumSeconds: requestedSeconds, expectedVideoSize, maxEndpointOffsetMs: 40 });
-      if (matching && expectWebCodecs && (track.origin === "program" || (track.origin === "host" && track.kind === "iso"))) {
+      if (matching && expectWebCodecs && (track.origin === "program" || ((expectWebCodecsOpus || track.origin === "host") && track.kind === "iso"))) {
         assert.equal(matching.pipeline, "webcodecs", `${track.label} must be captured with the studio WebCodecs encoder`);
       }
       if (matching && expectOwnedCameraFrames && (track.kind === "iso" || track.origin === "program")) {
@@ -751,7 +809,7 @@ try {
         const video = evidence.metrics.timelines.find(stream => stream.kind === "video");
         assert.equal(video?.codec, "h264", "Encoded H.264 video");
         if (hardwareProgram) assert.equal(video.codecTag, "avc3", "Program MP4 preserves in-band H.264 configuration");
-        assert.equal(evidence.metrics.timelines.find(stream => stream.kind === "audio")?.codec, "aac", "Encoded AAC audio");
+        assert.equal(evidence.metrics.timelines.find(stream => stream.kind === "audio")?.codec, expectWebCodecsOpus ? "opus" : "aac", "Encoded audio matches the selected recording profile");
       }
       if (track.kind === "iso" || track.origin === "program") assert.notEqual(evidence.metrics.avDriftMs, null, `${track.label} contains both A/V streams`);
     } catch (error) {
