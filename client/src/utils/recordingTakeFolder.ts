@@ -161,11 +161,14 @@ async function writeVerifiedTrackFile(directory: TakeDirectoryHandle, name: stri
         return { file: written, hashes: expected };
       }
     }
-    throw new Error('The saved recording bytes did not match after a retry.');
+    throw new FolderRecordingIntegrityError('The saved recording bytes did not match after a retry.', expected!);
   } catch (error) {
     try {
       if (await ownsFile(directory, name, handle, written.size, (written as File).lastModified)) await directory.removeEntry?.(name);
     } catch { /* Leave the file alone when ownership cannot be established. */ }
+    if (known && isNamedError(error, 'NotReadableError')) {
+      throw new FolderRecordingIntegrityError('The saved recording could not be read for verification.', known);
+    }
     throw error;
   }
 }
@@ -228,7 +231,7 @@ function createProgressiveVideoFile(directory: TakeDirectoryHandle, fileName: st
       await work;
       await release();
     },
-    async finish(expected: number, header?: Blob): Promise<Blob | null> {
+    async finish(expected: number, header?: Blob, originalHashes?: RecordingHashes): Promise<Blob | null> {
       settling = true;
       await work;
       if (!writable || !handle) return null;
@@ -239,7 +242,7 @@ function createProgressiveVideoFile(directory: TakeDirectoryHandle, fileName: st
         if (!await stillOwnsTarget(0, originalModified)) { await release(); return null; }
         await writable.close();
         const file = await handle.getFile();
-        if (file.size !== expected || !await matchesRecordingHashes(file, await hashesForPieces(parts, verified))) {
+        if (file.size !== expected || !await matchesRecordingHashes(file, originalHashes ?? await hashesForPieces(parts, verified))) {
           if (await stillOwnsTarget(file.size, (file as File).lastModified)) await directory.removeEntry?.(fileName);
           throw new Error('The staged video did not match its verified checkpoints.');
         }
@@ -261,7 +264,16 @@ export interface FolderTrackWriterOptions {
   now?: () => number;
 }
 
+export class FolderRecordingIntegrityError extends Error {
+  constructor(message: string, readonly originalHashes: RecordingHashes) {
+    super(message);
+    this.name = 'FolderRecordingIntegrityError';
+  }
+}
+
 export interface FolderTrackFinishOptions {
+  /** A replacement guest transfer must reproduce the original input byte for byte. */
+  originalHashes?: RecordingHashes;
   mimeType?: string;
   /** Replaces the first `header.size` bytes (e.g. a WAV header with real sizes). */
   header?: Blob;
@@ -388,7 +400,7 @@ export function createFolderTrackWriter(
         if (failure) throw failure;
         const header = finishOptions.header;
         const expected = committedSize;
-        const staged = await progressive.finish(expected, header);
+        const staged = await progressive.finish(expected, header, finishOptions.originalHashes);
         if (staged) {
           try { await directory.removeEntry?.(partsName, { recursive: true }); } catch { /* The verified final file is ready. */ }
           return mimeTypeBlob(staged, finishOptions.mimeType);
@@ -404,10 +416,12 @@ export function createFolderTrackWriter(
         let file: Blob;
         try {
           if (await entryExists(directory, fileName)) throw new Error('A file with this name already exists.');
-          const hashes = await hashesForPieces(pieces, verified);
+          const hashes = finishOptions.originalHashes ?? await hashesForPieces(pieces, verified);
           ({ file } = await writeVerifiedTrackFile(directory, fileName, pieces, hashes));
         } catch (error) {
-          throw new Error(`Could not finish “${path}”. Its parts remain in “${partsName}”. ${error instanceof Error ? error.message : ''}`.trim(), { cause: error });
+          const message = `Could not finish “${path}”. Its parts remain in “${partsName}”. ${error instanceof Error ? error.message : ''}`.trim();
+          if (error instanceof FolderRecordingIntegrityError) throw new FolderRecordingIntegrityError(message, error.originalHashes);
+          throw new Error(message, { cause: error });
         }
         if (committed.length) {
           try { await directory.removeEntry?.(partsName, { recursive: true }); } catch { /* Parts are a harmless leftover. */ }

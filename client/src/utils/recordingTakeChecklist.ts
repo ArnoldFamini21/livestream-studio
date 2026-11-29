@@ -1,9 +1,10 @@
 import type { Participant } from '@studio/shared';
 import type { ExpectedTakeTrack, TakeManifest, TakeManifestTrack } from './recordingTakeManifest.ts';
-import { recordingPathSegment, reopenTakeFolder, TAKE_MANIFEST_FILE_NAME, takeTrackSegments, type TakeDirectoryHandle, type TakeFolder } from './recordingTakeFolder.ts';
+import { FolderRecordingIntegrityError, recordingPathSegment, reopenTakeFolder, TAKE_MANIFEST_FILE_NAME, takeTrackSegments, type FolderTrackWriter, type TakeDirectoryHandle, type TakeFolder } from './recordingTakeFolder.ts';
 import { getTrackFileName } from './recordingTrackStore.ts';
-import type { ReceivedTrackEntry, ReceivedTrackSink } from './recordingTransferSession.ts';
-import type { TransferTrackAnnouncement } from './recordingTransferProtocol.ts';
+import { ReplayGuestRecording, type ReceivedTrackEntry, type ReceivedTrackSink } from './recordingTransferSession.ts';
+import { base64ToBytes, bytesToBase64, type TransferTrackAnnouncement } from './recordingTransferProtocol.ts';
+import { matchesRecordingHashes, type RecordingHashes } from './recordingTakeIntegrity.ts';
 
 const MAX_MANIFEST_BYTES = 1024 * 1024;
 const MAX_TAKE_SCAN = 100;
@@ -202,6 +203,7 @@ interface GuestReceipt {
   kind: string;
   mimeType: string;
   expectedBytes?: number;
+  originalHashes?: RecordingHashes;
 }
 
 const receiptName = (track: TransferTrackAnnouncement) => TRANSFER_TRACK_ID.test(track.id)
@@ -213,11 +215,23 @@ async function readGuestReceipt(folder: TakeFolder, track: TransferTrackAnnounce
   if (!name) return null;
   try {
     const file = await (await folder.directory.getFileHandle(name)).getFile();
-    if (file.size > 8192) return null;
+    // A repair receipt also carries 32-byte digests from the first transfer.
+    if (file.size > 8 * 1024 * 1024) throw new Error('The saved guest recording receipt is too large to verify.');
     const value: unknown = JSON.parse(await file.text());
     if (!isObject(value) || !isText(value.path) || !takeTrackSegments(folder.path, value.path)
         || value.label !== track.label || value.kind !== track.kind || value.mimeType !== track.mimeType) return null;
-    return { path: value.path, label: track.label, kind: track.kind, mimeType: track.mimeType,
+    let originalHashes: RecordingHashes | undefined;
+    if (value.originalHashes !== undefined) {
+      if (!Array.isArray(value.originalHashes) || !value.originalHashes.length) throw new Error('The guest recording repair receipt is invalid.');
+      originalHashes = value.originalHashes.map(block => {
+        if (!Array.isArray(block) || !Number.isSafeInteger(block[0]) || block[0] <= 0 || block[0] > 4 * 1024 * 1024
+            || typeof block[1] !== 'string' || !/^[A-Za-z0-9+/]{43}=$/.test(block[1])) {
+          throw new Error('The guest recording repair receipt contains an invalid checksum.');
+        }
+        return { size: block[0], digest: base64ToBytes(block[1]) };
+      });
+    }
+    return { path: value.path, label: track.label, kind: track.kind, mimeType: track.mimeType, originalHashes,
       ...(typeof value.expectedBytes === 'number' && Number.isSafeInteger(value.expectedBytes) && value.expectedBytes > 0
         ? { expectedBytes: value.expectedBytes } : {}) };
   } catch (error) {
@@ -226,11 +240,13 @@ async function readGuestReceipt(folder: TakeFolder, track: TransferTrackAnnounce
   }
 }
 
-async function saveGuestReceipt(folder: TakeFolder, track: TransferTrackAnnouncement, path: string, expectedBytes?: number): Promise<void> {
+async function saveGuestReceipt(folder: TakeFolder, track: TransferTrackAnnouncement, path: string, expectedBytes?: number, originalHashes?: RecordingHashes): Promise<void> {
   const name = receiptName(track);
   if (!name) return;
   const { label, kind, mimeType } = track;
-  await folder.writeJson(name, { path, label, kind, mimeType, expectedBytes });
+  await folder.writeJson(name, { path, label, kind, mimeType, expectedBytes,
+    ...(originalHashes ? { originalHashes: originalHashes.map(block => [block.size, bytesToBase64(block.digest)]) } : {}),
+  });
 }
 
 async function readFinalGuestFile(folder: TakeFolder, receipt: GuestReceipt): Promise<Blob | null> {
@@ -249,7 +265,7 @@ async function readFinalGuestFile(folder: TakeFolder, receipt: GuestReceipt): Pr
 export async function openGuestTrackSink(take: TakeFolder, participantId: string, participantName: string, track: TransferTrackAnnouncement): Promise<ReceivedTrackSink> {
   const receipt = await readGuestReceipt(take, track);
   const existing = receipt && track.totalBytes === receipt.expectedBytes ? await readFinalGuestFile(take, receipt) : null;
-  if (existing && receipt) {
+  if (existing && receipt && (!receipt.originalHashes || await matchesRecordingHashes(existing, receipt.originalHashes))) {
     const savedFile = { bytes: existing.size, path: receipt.path, file: existing };
     return {
       savedFile, accepted: () => savedFile.bytes,
@@ -257,21 +273,33 @@ export async function openGuestTrackSink(take: TakeFolder, participantId: string
       async finish() { return savedFile; },
     };
   }
-  const writer = (receipt ? await take.reopenTrackWriter(receipt.path, track.available) : null)
-    ?? await take.createTrackWriter(take.participantFolder(participantId, participantName), getTrackFileName(track.label, track.mimeType));
-  // Persist the exact target before the guest sends any bytes.
-  await saveGuestReceipt(take, track, writer.path);
-  return {
-    write: (bytes) => writer.append(new Blob([bytes as Uint8Array<ArrayBuffer>])),
-    accepted: () => writer.acceptedBytes(),
-    async finish({ header, totalBytes }) {
-      await saveGuestReceipt(take, track, writer.path, totalBytes);
-      const file = await writer.finish({
-        mimeType: track.mimeType,
-        ...(header ? { header: new Blob([header as Uint8Array<ArrayBuffer>]) } : {}),
-      });
-      if (file.size !== totalBytes) throw new Error(`Only ${file.size} of ${totalBytes} bytes were saved.`);
-      return { bytes: file.size, path: writer.path, file };
-    },
+  const freshWriter = () => take.createTrackWriter(take.participantFolder(participantId, participantName), getTrackFileName(track.label, track.mimeType));
+  const makeSink = async (writer: FolderTrackWriter, originalHashes?: RecordingHashes): Promise<ReceivedTrackSink> => {
+    // Persist both the replacement path and the original hashes before requesting a resend.
+    await saveGuestReceipt(take, track, writer.path, undefined, originalHashes);
+    return {
+      write: bytes => writer.append(new Blob([bytes as Uint8Array<ArrayBuffer>])),
+      accepted: () => writer.acceptedBytes(),
+      async finish({ header, totalBytes }) {
+        await saveGuestReceipt(take, track, writer.path, totalBytes, originalHashes);
+        let file: Blob;
+        try {
+          file = await writer.finish({ mimeType: track.mimeType, originalHashes,
+            ...(header ? { header: new Blob([header as Uint8Array<ArrayBuffer>]) } : {}),
+          });
+        } catch (error) {
+          if (originalHashes || !(error instanceof FolderRecordingIntegrityError)) throw error;
+          // Keep the earlier parts intact. A fresh writer gets exactly one replay from this guest.
+          throw new ReplayGuestRecording(await makeSink(await freshWriter(), error.originalHashes));
+        }
+        if (file.size !== totalBytes) throw new Error(`Only ${file.size} of ${totalBytes} bytes were saved.`);
+        return { bytes: file.size, path: writer.path, file };
+      },
+    };
   };
+  // A repair that had already reached Finish must start fresh if the verified final file is absent.
+  const resumed = receipt && !(receipt.originalHashes && receipt.expectedBytes !== undefined)
+    ? await take.reopenTrackWriter(receipt.path, track.available) : null;
+  const writer = resumed ?? await freshWriter();
+  return makeSink(writer, receipt?.originalHashes);
 }
