@@ -175,7 +175,7 @@ async function writeVerifiedTrackFile(directory: TakeDirectoryHandle, name: stri
 
 /** Keep the final browser swap file caught up with durable parts during a long take.
  * The public filename remains empty until close. Parts stay authoritative after a crash. */
-function createProgressiveVideoFile(directory: TakeDirectoryHandle, fileName: string, parts: Blob[], verified: WeakMap<Blob, RecordingHashes>) {
+function createProgressiveVideoFile(directory: TakeDirectoryHandle, fileName: string, parts: Blob[]) {
   let handle: TakeFileHandle | undefined;
   let writable: TakeFileWritable | undefined;
   let originalModified: number | undefined;
@@ -231,7 +231,7 @@ function createProgressiveVideoFile(directory: TakeDirectoryHandle, fileName: st
       await work;
       await release();
     },
-    async finish(expected: number, header?: Blob, originalHashes?: RecordingHashes): Promise<Blob | null> {
+    async finish(expected: number, hashes: RecordingHashes, header?: Blob): Promise<Blob | null> {
       settling = true;
       await work;
       if (!writable || !handle) return null;
@@ -242,7 +242,7 @@ function createProgressiveVideoFile(directory: TakeDirectoryHandle, fileName: st
         if (!await stillOwnsTarget(0, originalModified)) { await release(); return null; }
         await writable.close();
         const file = await handle.getFile();
-        if (file.size !== expected || !await matchesRecordingHashes(file, originalHashes ?? await hashesForPieces(parts, verified))) {
+        if (file.size !== expected || !await matchesRecordingHashes(file, hashes)) {
           if (await stillOwnsTarget(file.size, (file as File).lastModified)) await directory.removeEntry?.(fileName);
           throw new Error('The staged video did not match its verified checkpoints.');
         }
@@ -274,6 +274,8 @@ export class FolderRecordingIntegrityError extends Error {
 export interface FolderTrackFinishOptions {
   /** A replacement guest transfer must reproduce the original input byte for byte. */
   originalHashes?: RecordingHashes;
+  /** Persist the source proof before final bytes can become visible to another visit. */
+  beforeFinalWrite?(hashes: RecordingHashes): Promise<void>;
   mimeType?: string;
   /** Replaces the first `header.size` bytes (e.g. a WAV header with real sizes). */
   header?: Blob;
@@ -319,7 +321,7 @@ export function createFolderTrackWriter(
   let partsDirectory: Promise<TakeDirectoryHandle> | undefined;
   const committed = [...savedParts];
   const verified = new WeakMap<Blob, RecordingHashes>();
-  const progressive = createProgressiveVideoFile(directory, fileName, committed, verified);
+  const progressive = createProgressiveVideoFile(directory, fileName, committed);
   let committedSize = committed.reduce((total, part) => total + part.size, 0);
   let pending: Blob[] = [];
   let pendingSize = 0;
@@ -400,11 +402,6 @@ export function createFolderTrackWriter(
         if (failure) throw failure;
         const header = finishOptions.header;
         const expected = committedSize;
-        const staged = await progressive.finish(expected, header, finishOptions.originalHashes);
-        if (staged) {
-          try { await directory.removeEntry?.(partsName, { recursive: true }); } catch { /* The verified final file is ready. */ }
-          return mimeTypeBlob(staged, finishOptions.mimeType);
-        }
         const pieces: Blob[] = [];
         let skip = header ? Math.min(header.size, expected) : 0;
         if (header && skip) pieces.push(header.slice(0, skip));
@@ -415,10 +412,16 @@ export function createFolderTrackWriter(
         }
         let file: Blob;
         try {
-          if (await entryExists(directory, fileName)) throw new Error('A file with this name already exists.');
           const hashes = finishOptions.originalHashes ?? await hashesForPieces(pieces, verified);
-          ({ file } = await writeVerifiedTrackFile(directory, fileName, pieces, hashes));
+          await finishOptions.beforeFinalWrite?.(hashes);
+          const staged = await progressive.finish(expected, hashes, header);
+          if (staged) file = staged;
+          else {
+            if (await entryExists(directory, fileName)) throw new Error('A file with this name already exists.');
+            ({ file } = await writeVerifiedTrackFile(directory, fileName, pieces, hashes));
+          }
         } catch (error) {
+          await progressive.discard();
           const message = `Could not finish “${path}”. Its parts remain in “${partsName}”. ${error instanceof Error ? error.message : ''}`.trim();
           if (error instanceof FolderRecordingIntegrityError) throw new FolderRecordingIntegrityError(message, error.originalHashes);
           throw new Error(message, { cause: error });

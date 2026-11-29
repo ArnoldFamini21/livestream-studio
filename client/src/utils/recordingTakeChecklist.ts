@@ -215,18 +215,18 @@ async function readGuestReceipt(folder: TakeFolder, track: TransferTrackAnnounce
   if (!name) return null;
   try {
     const file = await (await folder.directory.getFileHandle(name)).getFile();
-    // A repair receipt also carries 32-byte digests from the first transfer.
+    // The receipt carries a 32-byte digest for each verified source window.
     if (file.size > 8 * 1024 * 1024) throw new Error('The saved guest recording receipt is too large to verify.');
     const value: unknown = JSON.parse(await file.text());
     if (!isObject(value) || !isText(value.path) || !takeTrackSegments(folder.path, value.path)
         || value.label !== track.label || value.kind !== track.kind || value.mimeType !== track.mimeType) return null;
     let originalHashes: RecordingHashes | undefined;
     if (value.originalHashes !== undefined) {
-      if (!Array.isArray(value.originalHashes) || !value.originalHashes.length) throw new Error('The guest recording repair receipt is invalid.');
+      if (!Array.isArray(value.originalHashes) || (!value.originalHashes.length && value.expectedBytes !== 0)) throw new Error('The guest recording receipt is invalid.');
       originalHashes = value.originalHashes.map(block => {
         if (!Array.isArray(block) || !Number.isSafeInteger(block[0]) || block[0] <= 0 || block[0] > 4 * 1024 * 1024
             || typeof block[1] !== 'string' || !/^[A-Za-z0-9+/]{43}=$/.test(block[1])) {
-          throw new Error('The guest recording repair receipt contains an invalid checksum.');
+          throw new Error('The guest recording receipt contains an invalid checksum.');
         }
         return { size: block[0], digest: base64ToBytes(block[1]) };
       });
@@ -251,13 +251,13 @@ async function saveGuestReceipt(folder: TakeFolder, track: TransferTrackAnnounce
 
 async function readFinalGuestFile(folder: TakeFolder, receipt: GuestReceipt): Promise<Blob | null> {
   const segments = takeTrackSegments(folder.path, receipt.path);
-  if (!segments || receipt.expectedBytes === undefined) return null;
+  if (!segments || !receipt.originalHashes || receipt.expectedBytes === undefined) return null;
   try {
     const participant = await folder.directory.getDirectoryHandle(segments[0]);
     const file = await (await participant.getFileHandle(segments[1])).getFile();
-    return file.size === receipt.expectedBytes ? file : null;
+    return file.size === receipt.expectedBytes && await matchesRecordingHashes(file, receipt.originalHashes) ? file : null;
   } catch (error) {
-    if (isFileMissing(error)) return null;
+    if (isFileMissing(error) || (isObject(error) && error.name === 'NotReadableError')) return null;
     throw error;
   }
 }
@@ -265,7 +265,7 @@ async function readFinalGuestFile(folder: TakeFolder, receipt: GuestReceipt): Pr
 export async function openGuestTrackSink(take: TakeFolder, participantId: string, participantName: string, track: TransferTrackAnnouncement): Promise<ReceivedTrackSink> {
   const receipt = await readGuestReceipt(take, track);
   const existing = receipt && track.totalBytes === receipt.expectedBytes ? await readFinalGuestFile(take, receipt) : null;
-  if (existing && receipt && (!receipt.originalHashes || await matchesRecordingHashes(existing, receipt.originalHashes))) {
+  if (existing && receipt) {
     const savedFile = { bytes: existing.size, path: receipt.path, file: existing };
     return {
       savedFile, accepted: () => savedFile.bytes,
@@ -281,10 +281,10 @@ export async function openGuestTrackSink(take: TakeFolder, participantId: string
       write: bytes => writer.append(new Blob([bytes as Uint8Array<ArrayBuffer>])),
       accepted: () => writer.acceptedBytes(),
       async finish({ header, totalBytes }) {
-        await saveGuestReceipt(take, track, writer.path, totalBytes, originalHashes);
         let file: Blob;
         try {
           file = await writer.finish({ mimeType: track.mimeType, originalHashes,
+            beforeFinalWrite: hashes => saveGuestReceipt(take, track, writer.path, totalBytes, hashes),
             ...(header ? { header: new Blob([header as Uint8Array<ArrayBuffer>]) } : {}),
           });
         } catch (error) {
@@ -297,8 +297,9 @@ export async function openGuestTrackSink(take: TakeFolder, participantId: string
       },
     };
   };
-  // A repair that had already reached Finish must start fresh if the verified final file is absent.
-  const resumed = receipt && !(receipt.originalHashes && receipt.expectedBytes !== undefined)
+  // A legacy size-only receipt or a failed final verification requires a fresh copy.
+  // In-progress receipts still resume from their durable checkpoints.
+  const resumed = receipt && receipt.expectedBytes === undefined
     ? await take.reopenTrackWriter(receipt.path, track.available) : null;
   const writer = resumed ?? await freshWriter();
   return makeSink(writer, receipt?.originalHashes);

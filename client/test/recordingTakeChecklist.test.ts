@@ -120,6 +120,51 @@ test('restores only durable guest bytes after host reload and confirms completed
   ]);
 });
 
+for (const legacy of [false, true]) {
+  const title = legacy
+    ? 'recovers a legacy size-only final receipt by requesting the guest original'
+    : 'verifies a same-sized file after the host closes between final write and read-back';
+  test(title, async () => {
+    const receiptName = `transfer-${capture.id}.json`;
+    const original = new Uint8Array([11, 22, 33, 44, 55]);
+    const damaged = new Uint8Array([11, 22, 0, 44, 55]);
+    let takeDirectory: MemoryDirectoryHandle;
+    let receiptAtClose: Blob | undefined;
+    const root = new MemoryDirectoryHandle('SSD', { savedBytes(name, data) {
+      if (name === 'Maria ISO.webm') receiptAtClose = takeDirectory.files.get(receiptName)?.data;
+      return data;
+    } });
+    const folder = await openTakeFolder(root, { studioName: 'Studio', startedAt: new Date(2026, 10, 23, 10) });
+    takeDirectory = folder.directory as MemoryDirectoryHandle;
+    const track = { ...capture, available: original.length, totalBytes: original.length };
+    const first = await openGuestTrackSink(folder, 'guest-1', 'Maria', track);
+    await first.write(original);
+    const saved = await first.finish({ totalBytes: original.length });
+    assert.ok(receiptAtClose, 'receipt was captured at the moment final bytes became visible');
+    const receipt = JSON.parse(await receiptAtClose.text());
+    assert.equal(receipt.expectedBytes, original.length);
+    assert.deepEqual(receipt.originalHashes, [[original.length, Buffer.from(await crypto.subtle.digest('SHA-256', original)).toString('base64')]]);
+    if (legacy) delete receipt.originalHashes;
+    // Restore exactly the receipt that existed at Close. Leave a same-sized file
+    // and the first run's parts as a browser crash before read-back could do.
+    await folder.writeJson(receiptName, receipt);
+    const participant = await takeDirectory.getDirectoryHandle('Maria');
+    (await participant.getFileHandle('Maria ISO.webm')).data = new Blob([damaged]);
+    const checkpoint = await participant.getDirectoryHandle('Maria ISO.webm.parts', { create: true });
+    (await checkpoint.getFileHandle('000001.part', { create: true })).data = new Blob([damaged]);
+
+    const reopened = await openGuestTrackSink(folder, 'guest-1', 'Maria', track);
+    assert.equal(reopened.savedFile, undefined);
+    assert.equal(reopened.accepted(), 0, 'replay starts at the guest original');
+    await reopened.write(original);
+    const recovered = await reopened.finish({ totalBytes: original.length });
+    assert.notEqual(recovered.path, saved.path);
+    assert.deepEqual(new Uint8Array(await recovered.file!.arrayBuffer()), original);
+    assert.deepEqual(new Uint8Array(await (await root.readFile(saved.path)).arrayBuffer()), damaged);
+    assert.equal((await openGuestTrackSink(folder, 'guest-1', 'Maria', track)).savedFile?.path, recovered.path);
+  });
+}
+
 test('offers private backups on new and existing devices and keeps a host opt-out', t => {
   const original = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
   let stored: string | null = null;
