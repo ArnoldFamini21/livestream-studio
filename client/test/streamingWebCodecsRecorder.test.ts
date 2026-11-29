@@ -34,7 +34,7 @@ function provideGlobals(context: TestContext, values: Record<string, unknown>) {
   }
 }
 
-function fixture(context: TestContext, profile?: StreamingWebCodecsRecorderProfile, direct = false) {
+function fixture(context: TestContext, profile?: StreamingWebCodecsRecorderProfile, direct = false, stableBetweenPaints = false) {
   let now = 1000;
   if (direct) context.mock.method(performance, 'now', () => now);
   provideGlobals(context, { BlobEvent: TestBlobEvent, ErrorEvent: TestErrorEvent });
@@ -65,6 +65,8 @@ function fixture(context: TestContext, profile?: StreamingWebCodecsRecorderProfi
   const encoderGate = new Promise<void>(resolve => { releaseEncoder = resolve; });
   const encoded: { id: number; ptsMs: number; durationMs: number }[] = [];
   const closed: number[] = [];
+  const blockedAdds: (() => void)[] = [];
+  let slowAdds = false;
   let omitNextPacket = false;
   class FakeSample {
     readonly id: number;
@@ -77,6 +79,7 @@ function fixture(context: TestContext, profile?: StreamingWebCodecsRecorderProfi
     constructor(readonly options: TrackSourceOptions) {}
     async add(sample: FakeSample) {
       await encoderGate;
+      if (slowAdds) await new Promise<void>(resolve => blockedAdds.push(resolve));
       if (omitNextPacket) { omitNextPacket = false; return; }
       encoded.push({ id: sample.id, ptsMs: Math.round(sample.init.timestamp * 1000), durationMs: Math.round(sample.duration * 1000) });
       this.options.onEncodedPacket({ timestamp: sample.init.timestamp, duration: sample.duration, byteLength: 1 });
@@ -132,7 +135,7 @@ function fixture(context: TestContext, profile?: StreamingWebCodecsRecorderProfi
     Mp4OutputFormat: FakeFormat,
   };
   const videoTrack = track('video') as unknown as ConstructorParameters<typeof StreamingWebCodecsRecorder>[1];
-  const notify = direct ? registerRecordingPaintTrack(videoTrack, canvas as unknown as HTMLCanvasElement) : null;
+  const notify = direct ? registerRecordingPaintTrack(videoTrack, canvas as unknown as HTMLCanvasElement, { stableBetweenPaints }) : null;
   const recorder = new StreamingWebCodecsRecorder(
     {} as MediaStream,
     videoTrack,
@@ -144,10 +147,18 @@ function fixture(context: TestContext, profile?: StreamingWebCodecsRecorderProfi
   const started = new Promise<void>((resolve) => { recorder.onstart = () => resolve(); });
   const stopped = new Promise<void>((resolve) => { recorder.onstop = () => resolve(); });
   recorder.ondataavailable = ({ data }) => chunks.push(data);
-  context.after(() => { recorder.stop(); releaseDrain(); releaseEncoder(); });
+  context.after(() => { slowAdds = false; for (const release of blockedAdds) release(); recorder.stop(); releaseDrain(); releaseEncoder(); });
   return {
     recorder, sources, chunks, started, stopped, releaseDrain, isDraining: () => draining, getFormatOptions: () => formatOptions,
     paint(id: number, at: number) { now = at; canvas.paintId = id; notify?.(); },
+    changeCanvas(id: number) { canvas.paintId = id; },
+    slowEncoder() { slowAdds = true; },
+    async finishOneAdd() {
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(blockedAdds.length, 1);
+      blockedAdds.shift()!();
+      await new Promise(resolve => setImmediate(resolve));
+    },
     at(at: number) { now = at; }, ended() { videoTrack.dispatchEvent(new Event('ended')); },
     omitPacket() { omitNextPacket = true; }, encoded, closed, releaseEncoder,
   };
@@ -174,19 +185,20 @@ test('streaming recorder forwards original bytes and waits for both encoder tail
   assert.deepEqual([...new Uint8Array(await new Blob(run.chunks).arrayBuffer())], [1, 2, 3, 4, 5, 6]);
 });
 
-test('direct intake snapshots every pre-Stop paint and drains the encoder before finalizing', { timeout: 5000 }, async context => {
+test('direct intake retains every paint when the encoder keeps up and closes on the observed cut', { timeout: 5000 }, async context => {
   const run = fixture(context, 'h264-opus', true);
   run.recorder.start();
   assert.equal(run.recorder.usesPaintedVideoFrames, true);
   run.paint(1, 1005); // Paint even while the muxer is still starting.
   run.paint(2, 1036);
+  run.releaseEncoder();
+  await new Promise(resolve => setImmediate(resolve));
   run.paint(3, 1090);
   run.at(1101);
   run.recorder.stop();
   run.paint(4, 1140);
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(run.isDraining(), false);
-  run.releaseEncoder();
+  assert.equal(run.isDraining(), true);
   run.releaseDrain();
   await run.stopped;
   assert.deepEqual(run.encoded, [
@@ -215,8 +227,8 @@ test('direct intake cuts on pause and natural input end and preserves the real a
   assert.deepEqual(run.encoded, [{ id: 1, ptsMs: 5, durationMs: 20 }, { id: 3, ptsMs: 39, durationMs: 11 }]);
 });
 
-test('a stalled encoder preserves accepted frames and reserves the most recent real pre-cut paint', async context => {
-  const run = fixture(context, 'h264-opus', true);
+test('a stalled encoder retains only its accepted frame and the newest actual pre-cut ISO paint', async context => {
+  const run = fixture(context, 'h264-opus', true, true);
   run.recorder.start();
   await run.started;
   for (let i = 1; i <= 24; i++) run.paint(i, 1000 + i * 32);
@@ -224,21 +236,62 @@ test('a stalled encoder preserves accepted frames and reserves the most recent r
   run.at(1780);
   run.recorder.stop();
   run.paint(25, 1800);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(run.isDraining(), false);
   run.releaseEncoder();
   run.releaseDrain();
   await run.stopped;
-  assert.deepEqual(run.encoded.map(({ id }) => id), [...Array.from({ length: 16 }, (_, i) => i + 1), 24]);
-  assert.deepEqual(run.encoded.at(-1), { id: 24, ptsMs: 768, durationMs: 12 });
-  assert.equal(run.encoded[15].durationMs, 32); // Preserve the genuine gap.
+  assert.deepEqual(run.encoded, [{ id: 1, ptsMs: 32, durationMs: 32 }, { id: 24, ptsMs: 768, durationMs: 12 }]);
   const stats = run.recorder.paintedVideoStats!;
   assert.equal(stats.receivedPaints, 24);
-  assert.equal(stats.submittedFrames, 17);
-  assert.equal(stats.encodedFrames, 17);
-  assert.equal(stats.supersededFrames, 7);
+  assert.equal(stats.submittedFrames, 2);
+  assert.equal(stats.encodedFrames, 2);
+  assert.equal(stats.snapshotsTaken, 2);
+  assert.equal(stats.supersededFrames, 22);
+  assert.equal(stats.supersededBeforeSnapshot, 22);
   assert.equal(stats.overloadEpisodes, 1);
-  assert.equal(stats.peakBufferedFrames, 17);
-  assert.equal(stats.peakBufferedBytes, 17 * 1280 * 720 * 4);
-  assert.deepEqual(run.closed.sort((a, b) => a - b), Array.from({ length: 24 }, (_, i) => i + 1));
+  assert.equal(stats.peakBufferedFrames, 2);
+  assert.equal(stats.peakBufferedBytes, 2 * 1280 * 720 * 4);
+  assert.deepEqual(run.closed, [1, 24]);
+});
+
+test('under sustained backpressure each encoder turn receives the latest completed camera picture', async context => {
+  const run = fixture(context, 'h264-opus', true, true);
+  run.slowEncoder();
+  run.recorder.start();
+  run.releaseEncoder();
+  for (let i = 1; i <= 30; i++) run.paint(i, 1000 + i * 40);
+  await run.finishOneAdd();
+  for (let i = 31; i <= 60; i++) run.paint(i, 1000 + i * 40);
+  await run.finishOneAdd();
+  for (let i = 61; i <= 90; i++) run.paint(i, 1000 + i * 40);
+  run.at(4612);
+  run.recorder.stop();
+  await run.finishOneAdd();
+  await run.finishOneAdd();
+  run.releaseDrain();
+  await run.stopped;
+  assert.deepEqual(run.encoded, [
+    { id: 1, ptsMs: 40, durationMs: 40 }, { id: 30, ptsMs: 1200, durationMs: 40 },
+    { id: 60, ptsMs: 2400, durationMs: 40 }, { id: 90, ptsMs: 3600, durationMs: 12 },
+  ]);
+  assert.deepEqual(run.closed, [1, 30, 60, 90]);
+  assert.equal(run.recorder.paintedVideoStats?.supersededBeforeSnapshot, 86);
+});
+
+test('a program canvas change outside a completed paint never leaks into the final picture', async context => {
+  const run = fixture(context, 'h264-opus', true);
+  run.recorder.start();
+  for (let i = 1; i <= 5; i++) run.paint(i, 1000 + i * 40);
+  run.changeCanvas(99); // A resize or incomplete draw that never notified a completed frame.
+  run.at(1208);
+  run.recorder.stop();
+  run.releaseEncoder();
+  run.releaseDrain();
+  await run.stopped;
+  assert.deepEqual(run.encoded.map(frame => frame.id), [1, 5]);
+  assert.deepEqual(run.closed.sort((a, b) => a - b), [1, 2, 3, 4, 5]);
+  assert.equal(run.recorder.paintedVideoStats?.peakBufferedFrames, 2);
 });
 
 test('overload drains normally when the encoder catches up during recording', async context => {
@@ -259,7 +312,7 @@ test('overload drains normally when the encoder catches up during recording', as
 });
 
 test('stopping while paused drains the latest overloaded paint only to the original pause cut', async context => {
-  const run = fixture(context, 'h264-opus', true);
+  const run = fixture(context, 'h264-opus', true, true);
   run.recorder.start();
   for (let i = 1; i <= 24; i++) run.paint(i, 1000 + i * 32);
   run.at(1775);
@@ -272,6 +325,31 @@ test('stopping while paused drains the latest overloaded paint only to the origi
   await run.stopped;
   assert.deepEqual(run.encoded.at(-1), { id: 24, ptsMs: 768, durationMs: 7 });
   assert.equal(run.recorder.paintedVideoStats?.longestDisplayMs, 32);
+});
+
+test('a delayed ISO keeps its actual pre-pause boundary and excludes pictures painted while paused', async context => {
+  const run = fixture(context, 'h264-opus', true, true);
+  run.recorder.start();
+  run.paint(1, 1005);
+  run.paint(2, 1040);
+  run.paint(3, 1075);
+  run.at(1085);
+  run.recorder.pause();
+  run.paint(99, 1200);
+  run.at(1285);
+  run.recorder.resume();
+  run.paint(4, 1300);
+  run.at(1311);
+  run.recorder.stop();
+  run.paint(100, 1350);
+  run.releaseEncoder();
+  run.releaseDrain();
+  await run.stopped;
+  assert.deepEqual(run.encoded, [
+    { id: 1, ptsMs: 5, durationMs: 35 }, { id: 3, ptsMs: 75, durationMs: 10 }, { id: 4, ptsMs: 100, durationMs: 11 },
+  ]);
+  assert.deepEqual(run.closed, [1, 3, 4]);
+  assert.equal(run.recorder.paintedVideoStats?.peakBufferedFrames, 3);
 });
 
 test('a recent pre-Start paint is the genuine first displayed image on the shared timeline', async context => {
