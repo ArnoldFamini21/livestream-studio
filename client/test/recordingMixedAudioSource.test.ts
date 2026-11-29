@@ -107,7 +107,8 @@ for (const pageClock of [false, true]) test(pageClock
     constructor(readonly sequence: number) {
       // PCM keeps playing through a temporary shift in callback timestamps.
       // Only the twelve genuinely missing blocks represent missing audio.
-      const reversal = pageClock && sequence >= 2400 && sequence < 4200 && sequence % 60 < 25 ? 45 : 0;
+      const reversal = pageClock && sequence >= 2400 && sequence < 4200 && sequence % 60 < 25
+        ? (sequence % 120 < 60 ? 45 : -45) : 0;
       const elapsed = sequence * 10 / (pageClock ? fast : 1);
       this.timestamp = 1e6 + (elapsed + rawJitterMs[sequence % 8] - reversal) * 1000;
     }

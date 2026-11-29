@@ -5,14 +5,15 @@ const WINDOW = 8;
 
 export class RecordingMixContinuity<T> {
   private history: number[] = [];
-  private pending: { value: T; phase: number; stampMs: number; durationMs: number }[] = [];
+  private arrivalHistory: number[] = [];
+  private pending: { value: T; phase: number; arrivalPhase: number; stampMs: number; durationMs: number }[] = [];
   private pcmMs = 0;
 
   get length() { return this.pending.length; }
   get ready() { return this.length > WINDOW; }
 
-  push(value: T, stampMs: number, durationMs: number) {
-    this.pending.push({ value, phase: stampMs - this.pcmMs, stampMs, durationMs });
+  push(value: T, stampMs: number, durationMs: number, arrivedMs = stampMs) {
+    this.pending.push({ value, phase: stampMs - this.pcmMs, arrivalPhase: arrivedMs - this.pcmMs, stampMs, durationMs });
     this.pcmMs += durationMs;
   }
 
@@ -31,15 +32,29 @@ export class RecordingMixContinuity<T> {
       }
       firstSourceMs = total / WINDOW;
     }
+    // If the source stamp claims to be in the future, use the independently
+    // observed receipt cadence to distinguish a real dropout from a jump
+    // in the browser's timestamp. Contiguous PCM has no arrival-phase step.
+    let receiptStepMs: number | null = null;
+    if (gapMs > 0 && this.pending.length >= WINDOW && this.arrivalHistory.length >= WINDOW) {
+      let total = 0;
+      for (let i = 0; i < WINDOW; i++) {
+        total += this.pending[i].arrivalPhase - this.arrivalHistory[this.arrivalHistory.length - WINDOW + i];
+      }
+      receiptStepMs = total / WINDOW;
+    }
     this.pending.shift();
-    if (gapMs) this.history = [];
+    if (gapMs) { this.history = []; this.arrivalHistory = []; }
+    this.arrivalHistory.push(front.arrivalPhase);
+    if (this.arrivalHistory.length > WINDOW + 1) this.arrivalHistory.shift();
     this.history.push(front.phase);
     if (this.history.length > WINDOW + 1) this.history.shift();
-    return { value: front.value, gapMs, firstSourceMs };
+    return { value: front.value, gapMs, firstSourceMs, receiptStepMs };
   }
 
   reset() {
     this.history = [];
+    this.arrivalHistory = [];
     this.pcmMs = 0;
   }
 

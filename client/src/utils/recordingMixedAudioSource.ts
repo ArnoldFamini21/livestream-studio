@@ -19,8 +19,9 @@ export function firstMixedAudioTimeMs(captured: number, arrived: number, started
 export function createRecordingMixedAudioSource(track: MediaStreamTrack, config: AudioEncodingConfig, library: Library) {
   const source = new library.AudioSampleSource(config);
   const startedAt = performance.now();
-  const reader = openRecordingAudioReader(track);
-  if (!reader) return null;
+  const opened = openRecordingAudioReader(track);
+  if (!opened) return null;
+  const reader = opened;
   let pausedAtMs: number | null = null;
   let pausedMs = 0;
   let stopped = false;
@@ -107,7 +108,7 @@ export function createRecordingMixedAudioSource(track: MediaStreamTrack, config:
     stats.lastBlockArrivedMs = arrived;
   }
 
-  async function writeBlock({ block, stamp, arrived, capture }: Input, sample: AudioSample, gapMs: number, firstSourceMs: number | null) {
+  async function writeBlock({ block, stamp, arrived, capture }: Input, sample: AudioSample, gapMs: number, firstSourceMs: number | null, receiptStepMs: number | null) {
     const frames = block.numberOfFrames;
     const duration = frames * 1000 / block.sampleRate;
     if (gapMs) {
@@ -122,8 +123,9 @@ export function createRecordingMixedAudioSource(track: MediaStreamTrack, config:
         // clock permits. A timestamp jump that later reverses must not buy
         // the same silence again. Never rewind or discard accepted sound.
         const nativeMs = block.timestamp / 1000;
-        if (stats.startAnchor === 'mix-context' && nativeMs <= arrived && firstSourceMs !== null) {
-          insertedMs = Math.min(gapMs, Math.max(0, firstSourceMs - previousOutputMs));
+        if (stats.startAnchor === 'mix-context') {
+          if (nativeMs > arrived) insertedMs = Math.min(gapMs, Math.max(0, receiptStepMs ?? 0));
+          else if (firstSourceMs !== null) insertedMs = Math.min(gapMs, Math.max(0, firstSourceMs - previousOutputMs));
         }
         stats.outputEndMs = previousOutputMs + insertedMs;
       }
@@ -161,11 +163,11 @@ export function createRecordingMixedAudioSource(track: MediaStreamTrack, config:
   }
 
   async function writeNext() {
-    const { value, gapMs, firstSourceMs } = continuity.shift();
+    const { value, gapMs, firstSourceMs, receiptStepMs } = continuity.shift();
     let sample: AudioSample | undefined;
     try {
       sample = new library.AudioSample(value.block);
-      await writeBlock(value, sample, gapMs, firstSourceMs);
+      await writeBlock(value, sample, gapMs, firstSourceMs, receiptStepMs);
     } finally {
       if (sample) sample.close();
       else value.block.close();
@@ -227,7 +229,7 @@ export function createRecordingMixedAudioSource(track: MediaStreamTrack, config:
             clock.reset();
             continuity.reset();
           }
-          continuity.push({ block, stamp, arrived, capture }, stamp, block.numberOfFrames * 1000 / block.sampleRate);
+          continuity.push({ block, stamp, arrived, capture }, stamp, block.numberOfFrames * 1000 / block.sampleRate, arrived);
           transferred = true;
           if (!canMeasure || continuity.ready) await writeNext();
         } finally {
