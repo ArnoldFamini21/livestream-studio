@@ -94,6 +94,7 @@ export class StreamingWebCodecsRecorder extends EventTarget {
   }
   private audio: MediaStreamAudioTrackSource | ReturnType<typeof createRecordingMixedAudioSource> = null;
   private mixedAudio: ReturnType<typeof createRecordingMixedAudioSource> = null;
+  get mixedAudioClockStats() { return this.mixedAudio?.stats() ?? null; }
   private starting: Promise<void> | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
   private pending: Blob[] = [];
@@ -214,7 +215,8 @@ export class StreamingWebCodecsRecorder extends EventTarget {
     // Close intake for both sources in this turn. Output.finalize drains both
     // encoders before it closes the muxer and the append-only byte stream.
     this.video?.pause();
-    this.audio?.pause();
+    if (this.mixedAudio) void this.mixedAudio.stop();
+    else this.audio?.pause();
     void this.finish();
   }
 

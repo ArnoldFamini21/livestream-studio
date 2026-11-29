@@ -5,6 +5,7 @@ import {
   type ProgramAudioMixerChanges,
 } from './programAudioMixer.ts';
 import { connectSilentKeepAlive, createWebAudioProgramGraph, type WebAudioInputHandle } from './webAudioGraph.ts';
+import { cloneRecordingMixTrack } from './recordingMixClock.ts';
 
 /**
  * A mix with a stable output track: live inputs are added and swapped behind
@@ -14,6 +15,7 @@ import { connectSilentKeepAlive, createWebAudioProgramGraph, type WebAudioInputH
  */
 export interface LiveAudioMix {
   readonly track: MediaStreamTrack;
+  cloneTrack(): MediaStreamTrack;
   update(inputs: Iterable<ProgramAudioInput<MediaStreamTrack>>): ProgramAudioMixerChanges;
   clear(): void;
   dispose(): void;
@@ -37,6 +39,7 @@ export function createLiveAudioMix(
 
   return {
     track,
+    cloneTrack: () => cloneRecordingMixTrack(track, context),
     update(inputs) {
       if (disposed) return { added: [], removed: [], replaced: [], regained: [], failed: [] };
       return mixer.update(inputs);
