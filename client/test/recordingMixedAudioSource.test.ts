@@ -84,7 +84,9 @@ test('the stereo mix preserves every accepted sample at its source time and drai
   assert.equal(mixed.stats().outputFrames, mixed.stats().inputFrames);
 });
 
-test('corrects a measured fast mix through long interior cues, keeps a real source gap and excludes a paused cue', async t => {
+for (const pageClock of [false, true]) test(pageClock
+  ? 'recurring capture timestamp reversals cannot repeatedly insert silence into a verified program clock'
+  : 'corrects a measured fast mix through long interior cues, keeps a real source gap and excludes a paused cue', async t => {
   const Hz = 8000, frames = Hz / 100, fast = 1.0004;
   // The capture hardware produces 400 extra samples per million. Pulses are
   // placed on the true capture clock, independent of destination timestamps.
@@ -102,7 +104,13 @@ test('corrects a measured fast mix through long interior cues, keeps a real sour
     numberOfFrames = frames;
     sampleRate = Hz;
     timestamp: number;
-    constructor(readonly sequence: number) { this.timestamp = 1e6 + (sequence * 10 + rawJitterMs[sequence % 8]) * 1000; }
+    constructor(readonly sequence: number) {
+      // PCM keeps playing through a temporary shift in callback timestamps.
+      // Only the twelve genuinely missing blocks represent missing audio.
+      const reversal = pageClock && sequence >= 2400 && sequence < 4200 && sequence % 60 < 25 ? 45 : 0;
+      const elapsed = sequence * 10 / (pageClock ? fast : 1);
+      this.timestamp = 1e6 + (elapsed + rawJitterMs[sequence % 8] - reversal) * 1000;
+    }
     copyTo(plane: Float32Array, { planeIndex }: { planeIndex: number }) {
       const start = this.sequence * frames;
       for (let i = 0; i < frames; i++) {
@@ -180,15 +188,19 @@ test('corrects a measured fast mix through long interior cues, keeps a real sour
   await mixed.stop();
   const stats = mixed.stats();
   assert.equal(stats.inputFrames, acceptedBlocks * frames);
-  assert.ok(stats.correctedBlocks > 5000);
+  assert.ok(stats.correctedBlocks > (pageClock ? 3500 : 5000), `corrected ${stats.correctedBlocks} PCM blocks`);
   assert.ok(Math.abs(stats.lastMeasuredPpm! - 400) < 0.01);
   assert.ok(stats.outputFrames < stats.inputFrames);
-  assert.equal(stats.gaps, 1);
+  if (pageClock) {
+    assert.ok(stats.gaps > 20, 'exercised repeated signed timestamp changes');
+    assert.ok(stats.forwardGapMs > 1000, 'positive steps alone overstate missing audio by a second');
+    assert.ok(Math.abs(stats.insertedGapMs - 120) < 12, `measured missing PCM: ${stats.insertedGapMs}ms`);
+  } else assert.equal(stats.gaps, 1);
   assert.equal(stats.firstBlockTimings.length, 32);
-  assert.ok(stats.clockMeasurements < 126, 'compensating timing changes do not reset calibration');
+  assert.ok(stats.clockMeasurements < 126, 'paired clock sampled at most once per second');
   assert.equal(stats.finalBlockTimings.length, 8);
   assert.equal(gaps.length, 1);
-  assert.ok(Math.abs(gaps[0] - 0.120) < 1 / Hz);
+  assert.ok(Math.abs(gaps[0] - 0.120) < (pageClock ? 0.012 : 1 / Hz));
   assert.equal(heard.length, visible.length, 'paused cue stays absent');
   // Each new, independent clock interval needs 15s of evidence at startup.
   // The uncorrected mix would accumulate 46ms by this final interior cue.

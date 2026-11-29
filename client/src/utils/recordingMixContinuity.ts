@@ -5,25 +5,37 @@ const WINDOW = 8;
 
 export class RecordingMixContinuity<T> {
   private history: number[] = [];
-  private pending: { value: T; phase: number; durationMs: number }[] = [];
+  private pending: { value: T; phase: number; stampMs: number; durationMs: number }[] = [];
   private pcmMs = 0;
 
   get length() { return this.pending.length; }
   get ready() { return this.length > WINDOW; }
 
   push(value: T, stampMs: number, durationMs: number) {
-    this.pending.push({ value, phase: stampMs - this.pcmMs, durationMs });
+    this.pending.push({ value, phase: stampMs - this.pcmMs, stampMs, durationMs });
     this.pcmMs += durationMs;
   }
 
   shift() {
     const front = this.pending[0];
     const gapMs = this.detectGap(front.durationMs);
+    // Average a full render cadence in the new interval. Each later stamp
+    // refers back to the first surviving sample using the PCM between them.
+    // A single batched callback is an unreliable absolute time anchor.
+    let firstSourceMs: number | null = null;
+    if (gapMs > 0 && this.pending.length >= WINDOW) {
+      let elapsed = 0, total = 0;
+      for (let i = 0; i < WINDOW; i++) {
+        total += this.pending[i].stampMs - elapsed;
+        elapsed += this.pending[i].durationMs;
+      }
+      firstSourceMs = total / WINDOW;
+    }
     this.pending.shift();
     if (gapMs) this.history = [];
     this.history.push(front.phase);
     if (this.history.length > WINDOW + 1) this.history.shift();
-    return { value: front.value, gapMs };
+    return { value: front.value, gapMs, firstSourceMs };
   }
 
   reset() {

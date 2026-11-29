@@ -48,6 +48,8 @@ export function createRecordingMixedAudioSource(track: MediaStreamTrack, config:
     correctedBlocks: 0,
     gaps: 0,
     forwardGapMs: 0,
+    insertedGapMs: 0,
+    gapEvents: [] as { sourceMs: number; stepMs: number; insertedMs: number; previousOutputMs: number | null }[],
     startedAtMs: startedAt,
     stoppedAtMs: null as number | null,
     firstSourceMs: null as number | null,
@@ -105,15 +107,32 @@ export function createRecordingMixedAudioSource(track: MediaStreamTrack, config:
     stats.lastBlockArrivedMs = arrived;
   }
 
-  async function writeBlock({ block, stamp, arrived, capture }: Input, sample: AudioSample, gapMs: number) {
+  async function writeBlock({ block, stamp, arrived, capture }: Input, sample: AudioSample, gapMs: number, firstSourceMs: number | null) {
     const frames = block.numberOfFrames;
     const duration = frames * 1000 / block.sampleRate;
     if (gapMs) {
       await finishInterval();
-      clock.reset();
       stats.gaps++;
       stats.forwardGapMs += Math.max(0, gapMs);
-      if (calibrated) stats.outputEndMs! += Math.max(0, gapMs);
+      const previousOutputMs = stats.outputEndMs;
+      let insertedMs = 0;
+      if (calibrated && previousOutputMs !== null && gapMs > 0) {
+        insertedMs = gapMs;
+        // Missing PCM may advance the timeline only as far as the source
+        // clock permits. A timestamp jump that later reverses must not buy
+        // the same silence again. Never rewind or discard accepted sound.
+        const nativeMs = block.timestamp / 1000;
+        if (stats.startAnchor === 'mix-context' && nativeMs <= arrived && firstSourceMs !== null) {
+          insertedMs = Math.min(gapMs, Math.max(0, firstSourceMs - previousOutputMs));
+        }
+        stats.outputEndMs = previousOutputMs + insertedMs;
+      }
+      // The independent PCM-to-page rate remains valid across a callback
+      // clock reversal when every sample still arrived. Clear its history
+      // when the source actually lost time, including before calibration.
+      if (insertedMs > 0 || (!calibrated && gapMs > 0)) clock.reset();
+      stats.insertedGapMs += insertedMs;
+      if (stats.gapEvents.length < 64) stats.gapEvents.push({ sourceMs: stamp, stepMs: gapMs, insertedMs, previousOutputMs });
     }
     channels = block.numberOfChannels;
     sampleRate = block.sampleRate;
@@ -142,11 +161,11 @@ export function createRecordingMixedAudioSource(track: MediaStreamTrack, config:
   }
 
   async function writeNext() {
-    const { value, gapMs } = continuity.shift();
+    const { value, gapMs, firstSourceMs } = continuity.shift();
     let sample: AudioSample | undefined;
     try {
       sample = new library.AudioSample(value.block);
-      await writeBlock(value, sample, gapMs);
+      await writeBlock(value, sample, gapMs, firstSourceMs);
     } finally {
       if (sample) sample.close();
       else value.block.close();
