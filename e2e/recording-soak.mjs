@@ -246,6 +246,7 @@ function installObserver({ folder, useVp8Fallback, h264MimeType, programMimeType
       if (recorder.usesPaintedVideoFrames) row.paintedVideoStats = recorder.paintedVideoStats;
       if (recorder.mixedAudioClockStats) row.mixedAudioClock = recorder.mixedAudioClockStats;
       if (recorder.encoderPcmStats) row.encoderPcm = recorder.encoderPcmStats;
+      if (recorder.deviceAudioClockStats) row.deviceAudioClock = recorder.deviceAudioClockStats;
       performance.mark(`soak:stopped:${markSuffix}`);
       void hashing.then(() => { row.flushed = true; });
     };
