@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { formatTakeFolderName, openTakeFolder, recordingPathSegment, TAKE_MANIFEST_FILE_NAME } from '../src/utils/recordingTakeFolder.ts';
 import { createFolderRecordingTrackStoreFactory, getTrackFileName, type RecordingTrackStore, type RecordingTrackStoreFactory } from '../src/utils/recordingTrackStore.ts';
-import { MemoryDirectoryHandle, blobText } from './memoryDirectory.ts';
+import { MemoryDirectoryHandle, MemoryFileHandle, blobText } from './memoryDirectory.ts';
 
 const startedAt = new Date(2026, 10, 5, 21, 30);
 
@@ -210,6 +210,101 @@ describe('take folder layout', () => {
     await take.writeJson(TAKE_MANIFEST_FILE_NAME, { a: 1 });
     await take.writeJson(TAKE_MANIFEST_FILE_NAME, { a: 2 });
     assert.deepEqual(JSON.parse(await blobText(await root.readFile(`${take.path}/${TAKE_MANIFEST_FILE_NAME}`))), { a: 2 });
+  });
+});
+
+describe('recording storage byte integrity', () => {
+  const damage = (data: Blob) => new Blob([data.slice(0, 2), new Uint8Array(Math.min(3, data.size - 2)), data.slice(5)]);
+
+  it('retries a same-size corrupt checkpoint from the original chunks in order', async () => {
+    let attempts = 0;
+    const root = new MemoryDirectoryHandle('SSD', { savedBytes(name, bytes) {
+      return name.endsWith('.part') && ++attempts === 1 ? damage(bytes) : bytes;
+    } });
+    const take = await openTakeFolder(root, { studioName: 'Studio', startedAt });
+    const writer = await take.createTrackWriter('Host', 'camera.mp4');
+    await writer.append(new Blob(['begin']));
+    await writer.append(new Blob(['-middle-end']));
+    await writer.flush();
+    assert.equal(attempts, 2);
+    assert.equal(await (await writer.snapshot()).text(), 'begin-middle-end');
+    assert.equal(await (await writer.finish()).text(), 'begin-middle-end');
+    assert.deepEqual(root.list(), [writer.path]);
+  });
+
+  it('keeps the original input available if both checkpoint writes corrupt bytes', async () => {
+    let attempts = 0;
+    const root = new MemoryDirectoryHandle('SSD', { savedBytes(name, bytes) {
+      if (!name.endsWith('000002.part')) return bytes;
+      attempts++;
+      return damage(bytes);
+    } });
+    const take = await openTakeFolder(root, { studioName: 'Studio', startedAt });
+    const writer = await take.createTrackWriter('Host', 'camera.mp4');
+    await writer.append(new Blob(['prefix']));
+    await writer.flush();
+    await writer.append(new Blob(['-tail']));
+    await assert.rejects(writer.flush(), /did not match after a retry/);
+    assert.equal(await (await writer.snapshot()).text(), 'prefix-tail');
+    assert.equal(writer.committedBytes(), 6);
+    assert.equal(attempts, 2);
+    assert.equal(root.list().filter(name => name.endsWith('.part')).length, 1);
+  });
+
+  it('rebuilds a same-length corrupt progressive file from verified parts', async () => {
+    let closes = 0;
+    const root = new MemoryDirectoryHandle('SSD', { savedBytes(name, bytes) {
+      if (name !== 'program.mp4' || ++closes !== 1) return bytes;
+      // The observed take had a 126,976-byte zero-filled hole at this offset
+      // inside a 4 MiB disk window, with the length and container intact.
+      const offset = 1_953_792;
+      const hole = new Uint8Array(126_976);
+      return new Blob([bytes.slice(0, offset), hole, bytes.slice(offset + hole.length)]);
+    } });
+    const take = await openTakeFolder(root, { studioName: 'Studio', startedAt });
+    const writer = await take.createTrackWriter('Host', 'program.mp4');
+    const bytes = new Uint8Array(8 * 1024 * 1024).fill(73);
+    await writer.append(new Blob([bytes]));
+    await writer.append(new Blob(['correct tail']));
+    const final = await writer.finish();
+    assert.equal(closes, 2);
+    assert.deepEqual(new Uint8Array(await final.slice(0, bytes.length).arrayBuffer()), bytes);
+    assert.equal(await final.slice(bytes.length).text(), 'correct tail');
+    assert.deepEqual(root.list(), [writer.path]);
+  });
+
+  it('never retries or removes an external replacement during verification', async () => {
+    let participant: MemoryDirectoryHandle;
+    const replacement = new MemoryFileHandle('track.wav', {}, []);
+    replacement.data = new Blob(['external replacement']);
+    const root = new MemoryDirectoryHandle('SSD', { savedBytes(name, bytes) {
+      if (name !== replacement.name) return bytes;
+      participant.files.set(name, replacement);
+      return damage(bytes);
+    } });
+    const take = await openTakeFolder(root, { studioName: 'Studio', startedAt });
+    const writer = await take.createTrackWriter('Host', 'track.wav');
+    participant = await (take.directory as MemoryDirectoryHandle).getDirectoryHandle('Host');
+    await writer.append(new Blob(['recorded sound']));
+    await assert.rejects(writer.finish(), /destination changed/);
+    assert.equal(await (await root.readFile(writer.path)).text(), 'external replacement');
+    assert.equal(await (await writer.snapshot()).text(), 'recorded sound');
+  });
+
+  it('retains the verified parts when a final file repeatedly corrupts data', async () => {
+    let attempts = 0;
+    const root = new MemoryDirectoryHandle('SSD', { savedBytes(name, bytes) {
+      if (name !== 'audio.wav') return bytes;
+      attempts++;
+      return damage(bytes);
+    } });
+    const take = await openTakeFolder(root, { studioName: 'Studio', startedAt });
+    const writer = await take.createTrackWriter('Host', 'audio.wav');
+    await writer.append(new Blob(['original microphone']));
+    await assert.rejects(writer.finish(), /did not match after a retry/);
+    assert.equal(attempts, 2);
+    assert.equal(await (await writer.snapshot()).text(), 'original microphone');
+    assert.deepEqual(root.list(), [writer.path + '.parts/000001.part']);
   });
 });
 

@@ -11,6 +11,7 @@ export interface MemoryFsOptions {
   /** Fail writes to files whose name matches. */
   failWrite?: (name: string) => boolean;
   onWrite?: (name: string, bytes: number) => void;
+  savedBytes?: (name: string, bytes: Blob) => Blob;
   permission?: PermissionState;
   requestedPermission?: PermissionState;
 }
@@ -40,7 +41,7 @@ export class MemoryFileHandle {
       close: async () => {
         if (closed) return;
         closed = true;
-        this.data = next;
+        this.data = this.options.savedBytes?.(this.name, next) ?? next;
         this.modified = Math.max(Date.now(), this.modified + 1);
         this.events.push(`close:${this.name}`);
       },

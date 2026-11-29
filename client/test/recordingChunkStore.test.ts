@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { createRecordingChunkStore, type RecordingChunkDirectory } from '../src/utils/recordingChunkStore.ts';
 
-function disk(failAt = -1, failOnClose = false, waitForWrite?: (index: number) => Promise<void> | undefined) {
+function disk(failAt = -1, failOnClose = false, waitForWrite?: (index: number) => Promise<void> | undefined, savedBytes?: (index: number, data: Blob) => Blob) {
   let writes = 0;
   const files = new Map<string, Blob>();
   const directory: RecordingChunkDirectory = {
@@ -18,7 +18,7 @@ function disk(failAt = -1, failOnClose = false, waitForWrite?: (index: number) =
               if (shouldFail && !failOnClose) throw new Error('Disk full');
               data = blob;
             },
-            async close() { if (shouldFail && failOnClose) throw new Error('Commit failed'); files.set(name, data); },
+            async close() { if (shouldFail && failOnClose) throw new Error('Commit failed'); files.set(name, savedBytes?.(index, data) ?? data); },
           };
         },
         async getFile() { return files.get(name)!; },
@@ -182,6 +182,21 @@ describe('recording chunk storage', () => {
     assert.throws(() => original.slice(9, 13), { name: 'NotReadableError' });
   });
 
+  it('recovers a wrong, equal-length browser write and retains original bytes after a persistent failure', async () => {
+    for (const persistent of [false, true]) {
+      let warnings = 0;
+      const storage = disk(-1, false, undefined, (index, data) =>
+        index > 0 && (persistent || index === 1) ? new Blob([new Uint8Array(data.size)]) : data);
+      const store = createRecordingChunkStore(storage.directory, 'track', () => warnings++);
+      for (const chunk of ['start-', 'middle-', 'end']) {
+        store.append(new Blob([chunk]));
+        await store.flush();
+      }
+      assert.equal(await (await store.finish('video/mp4')).text(), 'start-middle-end');
+      assert.equal(warnings, persistent ? 1 : 0);
+      assert.equal(storage.files.size, persistent ? 1 : 3);
+    }
+  });
   it('supports browsers without disk storage', async () => {
     const store = createRecordingChunkStore();
     store.append(new Blob(['complete'])); store.append(new Blob());
