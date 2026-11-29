@@ -1,7 +1,7 @@
 import { drawClipCaption, type ClipCaptionCue, type ClipCaptionStyle } from './clipCaptions.ts';
 import type { EditSegment } from './editListExport.ts';
 import {
-  KeepRangeMapper,
+  mapVideoFrames,
   applyEdgeFades,
   chooseRenderVideoBitrate,
   computeRenderProgress,
@@ -180,55 +180,47 @@ export async function renderCleanedTrack(input: CleanedRenderInput): Promise<Cle
           const origin = camera === media ? firstTimestamp : await camera.getFirstTimestamp().catch(() => 0);
           const first = run.segments[0].sourceStart;
           const last = run.segments[run.segments.length - 1].sourceEnd;
+          let coveredEnd: number | undefined;
           if (input.pictureRuns) {
             // Capture and transcript endpoints may differ by one recorded frame.
             const tolerance = 0.12;
             const pictureStart = await track.getFirstTimestamp() - origin;
             const pictureEnd = await track.computeDuration() - origin;
+            coveredEnd = Math.min(last, pictureEnd);
             if (first < pictureStart - tolerance || last > pictureEnd + tolerance) {
               throw new Error(`${run.picture.label} does not cover its assigned camera range. Adjust the camera cuts or choose another track.`);
             }
           }
           const sink = new mb.VideoSampleSink(track);
-          const mapper = new KeepRangeMapper(run.segments);
+          const samples = sink.samples(origin + Math.max(0, first), origin + last);
           let wroteVideo = false;
-          for await (const sample of sink.samples(origin + Math.max(0, first), origin + last)) {
-            try {
-              throwIfCancelled(signal);
-              const sourceTime = sample.timestamp - origin;
-              const outputTime = mapper.map(sourceTime);
-              if (outputTime === null) {
-                if (mapper.done) break;
-                continue;
-              }
-              if (captionContext) {
-                const { canvas } = captionContext;
-                captionContext.clearRect(0, 0, canvas.width, canvas.height);
-                sample.drawWithFit(captionContext, { fit: 'contain' });
-                if (captions) {
-                  while (captions.cues[cueIndex]?.end <= outputTime) cueIndex += 1;
-                  const cue = captions.cues[cueIndex];
-                  if (cue && cue.start <= outputTime) {
-                    drawClipCaption(captionContext, [cue], outputTime, captions.style, canvas.width, canvas.height);
-                  }
+          for await (const { sample, timestamp, duration } of mapVideoFrames(samples, origin, run.segments, coveredEnd)) {
+            throwIfCancelled(signal);
+            if (captionContext) {
+              const { canvas } = captionContext;
+              captionContext.clearRect(0, 0, canvas.width, canvas.height);
+              sample.drawWithFit(captionContext, { fit: 'contain' });
+              if (captions) {
+                while (captions.cues[cueIndex]?.end <= timestamp) cueIndex += 1;
+                const cue = captions.cues[cueIndex];
+                if (cue && cue.start <= timestamp) {
+                  drawClipCaption(captionContext, [cue], timestamp, captions.style, canvas.width, canvas.height);
                 }
-                const duration = input.pictureRuns ? mapper.clipDuration(sourceTime, sample.duration || 1 / 30) : sample.duration;
-                const frame = new mb.VideoSample(canvas, { timestamp: outputTime, duration });
-                try {
-                  await videoSource.add(frame);
-                } finally {
-                  frame.close();
-                }
-              } else {
-                sample.setTimestamp(outputTime);
-                await videoSource.add(sample);
               }
-              wroteVideo = true;
-              videoSeconds = outputTime;
-              report();
-            } finally {
-              sample.close();
+              const frame = new mb.VideoSample(canvas, { timestamp, duration });
+              try {
+                await videoSource.add(frame);
+              } finally {
+                frame.close();
+              }
+            } else {
+              sample.setTimestamp(timestamp);
+              sample.setDuration(duration);
+              await videoSource.add(sample);
             }
+            wroteVideo = true;
+            videoSeconds = timestamp;
+            report();
           }
           if (input.audioMix && !wroteVideo) throw new Error(`${run.picture.label} has no footage in its edited range. Choose another track.`);
         } finally {

@@ -121,6 +121,7 @@ jobs:
             output/e2e/*.txt
             output/e2e/*.json
             output/e2e/*.log
+            output/e2e/multitrack-mix.mp4
             output/e2e/client-errors/*.png
             output/e2e/client-errors/*.txt
             output/e2e/client-errors/*.json

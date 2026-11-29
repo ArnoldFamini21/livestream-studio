@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
 import {
-  KeepRangeMapper,
+  mapVideoFrames,
   applyEdgeFades,
   buildRenderFileName,
   chooseRenderVideoBitrate,
@@ -30,16 +30,36 @@ describe('cleaned render planning', () => {
     assert.match(noAudio.reason || '', /audio/);
   });
 
-  it('drops frames inside cuts and re-times kept ones', () => {
-    const mapper = new KeepRangeMapper(segments);
-    assert.equal(mapper.map(0), 0);
-    assert.equal(mapper.map(1.5), 1.5);
-    assert.equal(mapper.map(2.4), null);
-    assert.equal(mapper.done, false);
-    assert.equal(mapper.map(3), 2);
-    assert.equal(mapper.map(4.5), 3.5);
-    assert.equal(mapper.map(5), null);
-    assert.equal(mapper.done, true);
+  it('keeps the frame already on screen at a camera cut until the next source frame', async () => {
+    const closed: number[] = [];
+    async function* samples() {
+      for (const time of [2.2, 3.05, 3.45]) {
+        yield { timestamp: 10 + time, duration: 0.05, time, close() { closed.push(time); } };
+      }
+    }
+    const cut = [{ sourceStart: 2.4, sourceEnd: 3.5, recordStart: 2.4 }];
+    const output = [];
+    for await (const { sample, timestamp, duration } of mapVideoFrames(samples(), 10, cut, 3.5)) {
+      output.push([sample.time, Number(timestamp.toFixed(2)), Number(duration.toFixed(2))]);
+    }
+    assert.deepEqual(output, [[2.2, 2.4, 0.65], [3.05, 3.05, 0.4], [3.45, 3.45, 0.05]]);
+    assert.deepEqual(closed, [2.2, 3.05, 3.45]);
+  });
+
+  it('maps the same held picture across removed footage and releases decoded samples on cancellation', async () => {
+    const closed: number[] = [];
+    async function* samples() {
+      for (const time of [0, 4, 4.5]) yield { timestamp: time, duration: 0.5, close() { closed.push(time); } };
+    }
+    const frames = mapVideoFrames(samples(), 0, segments);
+    const first = await frames.next();
+    assert.ok(!first.done);
+    assert.deepEqual([first.value.timestamp, first.value.duration], [0, 2]);
+    const second = await frames.next();
+    assert.ok(!second.done);
+    assert.deepEqual([second.value.timestamp, second.value.duration], [2, 1]);
+    await frames.return();
+    assert.deepEqual(closed, [0, 4]);
   });
 
   it('splits an audio block that straddles a cut', () => {

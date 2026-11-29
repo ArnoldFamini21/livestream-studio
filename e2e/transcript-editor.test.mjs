@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import test from 'node:test';
+import { promisify } from 'node:util';
+import ffmpegStatic from 'ffmpeg-static';
 import JSZip from 'jszip';
 import { createStudio, startHarness } from './harness.mjs';
 import { reviewFinishedEdit } from './edit-review-workflow.mjs';
@@ -10,8 +13,18 @@ import { reviewFinishedEdit } from './edit-review-workflow.mjs';
 const sessionId = 'test-editor-take';
 const fileId = sessionId + '-track-1';
 
+const run = promisify(execFile);
+const ffmpeg = process.env.FFMPEG_BIN || ffmpegStatic || 'ffmpeg';
+
+async function makeEditorPicture(filter) {
+  const { stdout } = await run(ffmpeg, ['-v', 'error', '-f', 'lavfi', '-i', filter, '-fps_mode', 'vfr',
+    '-c:v', 'libvpx', '-threads', '1', '-f', 'webm', 'pipe:1'], { encoding: 'buffer' });
+  return stdout.toString('base64');
+}
+
 async function seedMixTracks(page) {
-  await page.evaluate(async ({ sessionId, fileId }) => {
+  const cameraBytes = await makeEditorPicture('color=c=0xbd2820:s=160x120:r=20:d=3.2');
+  await page.evaluate(async ({ sessionId, fileId, cameraBytes }) => {
     const read = (request) => new Promise((resolve, reject) => {
       request.onsuccess = () => resolve(request.result);
       request.onerror = () => reject(request.error);
@@ -52,26 +65,7 @@ async function seedMixTracks(page) {
       };
       return { ...track, capture: stamp(track, delay) };
     };
-    const canvas = document.createElement('canvas');
-    canvas.width = 160;
-    canvas.height = 120;
-    const context = canvas.getContext('2d');
-    const stream = canvas.captureStream(20);
-    const recorder = new MediaRecorder(stream, { mimeType: 'video/webm;codecs=vp8' });
-    const chunks = [];
-    recorder.ondataavailable = (event) => chunks.push(event.data);
-    const stopped = new Promise((resolve) => recorder.addEventListener('stop', resolve, { once: true }));
-    recorder.start();
-    const started = performance.now();
-    while (performance.now() - started < 3200) {
-      context.fillStyle = '#bd2820';
-      context.fillRect(0, 0, canvas.width, canvas.height);
-      await new Promise((resolve) => setTimeout(resolve, 46));
-    }
-    recorder.stop();
-    await stopped;
-    stream.getTracks().forEach((track) => track.stop());
-    const picture = new Blob(chunks, { type: 'video/webm' });
+    const picture = new Blob([Uint8Array.from(atob(cameraBytes), char => char.charCodeAt(0))], { type: 'video/webm' });
     const camera = { id: 'guest-iso', label: 'Guest ISO', fileName: 'guest-iso.webm',
       kind: 'iso', type: picture.type, size: picture.size, blob: picture, sessionId };
     const transaction = db.transaction(['files', 'sessions'], 'readwrite');
@@ -91,33 +85,16 @@ async function seedMixTracks(page) {
       transaction.onerror = () => reject(transaction.error);
     });
     db.close();
-  }, { sessionId, fileId });
+  }, { sessionId, fileId, cameraBytes });
 }
 
-async function seedTake(page, durationSeconds = 3.5) {
-  return page.evaluate(async ({ sessionId, fileId, durationSeconds }) => {
-    const canvas = document.createElement('canvas');
-    canvas.width = 320;
-    canvas.height = 180;
-    const context = canvas.getContext('2d');
-    const stream = canvas.captureStream(20);
-    const track = stream.getVideoTracks()[0];
-    const recording = new MediaRecorder(stream, { mimeType: 'video/webm;codecs=vp8' });
-    const chunks = [];
-    recording.ondataavailable = (event) => chunks.push(event.data);
-    const finished = new Promise((resolve) => recording.addEventListener('stop', resolve, { once: true }));
-    recording.start();
-    const start = performance.now();
-    while (performance.now() - start < durationSeconds * 1000) {
-      const elapsed = performance.now() - start;
-      context.fillStyle = elapsed < 2200 ? '#102a57' : '#315426';
-      context.fillRect(0, 0, canvas.width, canvas.height);
-      await new Promise((resolve) => setTimeout(resolve, 46));
-    }
-    recording.stop();
-    await finished;
-    track.stop();
-    const blob = new Blob(chunks, { type: 'video/webm' });
+async function seedTake(page, durationSeconds = 3.5, sparsePicture = false) {
+  let filter = `color=c=0x102a57:s=320x180:r=20:d=${durationSeconds},drawbox=color=0x315426:t=fill:enable='gte(t,2.2)'`;
+  // Keep the green picture active across the 2.4 s camera cut without emitting a new frame until 3.05 s.
+  if (sparsePicture) filter += ",select='not(between(t,2.25,3.0))'";
+  const encoded = await makeEditorPicture(filter);
+  return page.evaluate(async ({ sessionId, fileId, durationSeconds, encoded }) => {
+    const blob = new Blob([Uint8Array.from(atob(encoded), char => char.charCodeAt(0))], { type: 'video/webm' });
     const fileName = 'test-program.webm';
     const metadata = { id: fileId, label: 'Program', fileName, size: blob.size, type: blob.type, kind: 'program' };
     const open = indexedDB.open('livestream-studio-recording-library', 1);
@@ -142,7 +119,7 @@ async function seedTake(page, durationSeconds = 3.5) {
     });
     db.close();
     return { sourceSize: blob.size, digest: Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', await blob.arrayBuffer()))) };
-  }, { sessionId, fileId, durationSeconds });
+  }, { sessionId, fileId, durationSeconds, encoded });
 }
 
 async function seedEdit(page, sourceSize, durationSeconds = 3.5) {
@@ -301,7 +278,7 @@ test('preview, save and download a speaker mix and camera cuts using recorded tr
     const fixtureUrl = harness.url + '/mix-fixture';
     await seedPage.route(fixtureUrl, (route) => route.fulfill({ contentType: 'text/html', body: '<!doctype html><title>Mix fixture</title>' }));
     await seedPage.goto(fixtureUrl);
-    const { sourceSize } = await seedTake(seedPage);
+    const { sourceSize } = await seedTake(seedPage, 3.5, true);
     await seedMixTracks(seedPage);
     await seedPage.close();
     const { page } = await createStudio(browser, { url: harness.url, name: 'Mix editor test' });
@@ -344,18 +321,6 @@ test('preview, save and download a speaker mix and camera cuts using recorded tr
     });
     const measured = await preview.evaluate(async (video) => {
       if (video.readyState < 1) await new Promise((resolve) => video.addEventListener('loadedmetadata', resolve, { once: true }));
-      const canvas = document.createElement('canvas');
-      canvas.width = video.videoWidth;
-      canvas.height = video.videoHeight;
-      const painter = canvas.getContext('2d');
-      const pixelAt = async (seconds) => {
-        const seeked = new Promise((resolve) => video.addEventListener('seeked', resolve, { once: true }));
-        video.currentTime = seconds;
-        await seeked;
-        painter.drawImage(video, 0, 0);
-        return Array.from(painter.getImageData(canvas.width / 2, canvas.height / 4, 1, 1).data).slice(0, 3);
-      };
-      const [before, middle, after] = [await pixelAt(0.45), await pixelAt(1.5), await pixelAt(2.8)];
       const bytes = await (await fetch(video.src)).arrayBuffer();
       const hash = [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))].map((byte) => byte.toString(16).padStart(2, '0')).join('');
       const context = new AudioContext({ sampleRate: 48_000 });
@@ -374,7 +339,7 @@ test('preview, save and download a speaker mix and camera cuts using recorded tr
           }
           return 2 * Math.hypot(sine, cosine) / samples;
         };
-        return { hash, before, middle, after, width: video.videoWidth, height: video.videoHeight,
+        return { hash, width: video.videoWidth, height: video.videoHeight,
           host: amplitude(440, 0.35), guest: amplitude(880, 1.45), early: amplitude(330, 0.35), late: amplitude(330, 1.45) };
       } finally {
         await context.close();
@@ -384,10 +349,6 @@ test('preview, save and download a speaker mix and camera cuts using recorded tr
     assert.ok(measured.guest < 0.025 && measured.early < 0.025, JSON.stringify(measured));
     assert.ok(measured.late > 0.105 && measured.late < 0.17, JSON.stringify(measured));
     assert.deepEqual([measured.width, measured.height], [320, 180]);
-    assert.ok(measured.before[2] > measured.before[0] * 2, JSON.stringify(measured));
-    assert.ok(measured.middle[0] > measured.middle[1] * 2, JSON.stringify(measured));
-    assert.ok(measured.after[1] > measured.after[0] + 20, JSON.stringify(measured));
-
     const downloaded = page.waitForEvent('download');
     await editor.getByRole('button', { name: 'Download mixed MP4', exact: true }).click();
     const exportFile = await downloaded;
@@ -395,6 +356,16 @@ test('preview, save and download a speaker mix and camera cuts using recorded tr
     const output = path.join(harness.artifactDir, 'multitrack-mix.mp4');
     await exportFile.saveAs(output);
     assert.equal(createHash('sha256').update(await readFile(output)).digest('hex'), measured.hash);
+    // Decode the exact preview/download bytes. A paused HTML video can still display the previous compositor frame after seeking.
+    const { stdout: pixels } = await run(ffmpeg, ['-v', 'error', '-threads', '1', '-i', output, '-an', '-vf',
+      "fps=20,select='eq(n,9)+eq(n,30)+eq(n,56)',crop=2:2:iw/2:ih/4,format=rgb24",
+      '-fps_mode', 'passthrough', '-threads', '1', '-frames:v', '3', '-f', 'rawvideo', 'pipe:1'], { encoding: 'buffer' });
+    assert.equal(pixels.length, 3 * 2 * 2 * 3);
+    const [before, middle, after] = [0, 12, 24].map(offset => [...pixels.subarray(offset, offset + 3)]);
+    const colors = JSON.stringify({ before, middle, after });
+    assert.ok(before[2] > before[0] * 2, colors);
+    assert.ok(middle[0] > middle[1] * 2, colors);
+    assert.ok(after[1] > after[0] + 20, colors);
     await hostGain.press('ArrowRight');
     assert.equal(await preview.count(), 0);
   } finally {
