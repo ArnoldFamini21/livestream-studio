@@ -137,6 +137,7 @@ function installCueSource({ fps, frames, wide }) {
     recorder.addEventListener('start', () => { row.started = true; }, { once: true });
     recorder.addEventListener('stop', () => {
       if (recorder.mixedAudioClockStats) row.mixedAudioClock = recorder.mixedAudioClockStats;
+      if (recorder.encoderPcmStats) row.encoderPcm = recorder.encoderPcmStats;
     }, { once: true });
   }
   window.MediaRecorder = class extends NativeRecorder {
