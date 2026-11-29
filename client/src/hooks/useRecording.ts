@@ -18,6 +18,7 @@ import {
   type ProgressiveUploadState,
 } from '../utils/progressiveRecordingUpload.ts';
 import type { LocalProgressiveUploadConfig } from './useLocalRecording.ts';
+import { RECORDING_INTERRUPTED_MESSAGE } from '../utils/studioRecordingStatus.ts';
 import { timelineNow } from '../utils/recordingTakeManifest.ts';
 import { stopPrimaryRecording, type PrimaryRecordingRecorder } from '../utils/primaryRecordingRecorder.ts';
 
@@ -190,7 +191,7 @@ export function useRecording(roomName = 'Studio') {
         // Attach immediately: recorder errors can stop capture before the user
         // presses Stop. The final data event is delivered before this handler.
         recorder.onstop = () => { void chunkStore.finish(recorder.mimeType).then(resolveFinished, rejectFinished); };
-        recorder.onerror = () => setStorageWarning('A recording track was interrupted. Stop and save the available footage.');
+        recorder.onerror = () => setStorageWarning(RECORDING_INTERRUPTED_MESSAGE);
         const track: RecordingTrack = { participantId: id, name, kind, recorder, chunkStore, finished, cleanup };
         void finished.catch(() => {}); // stopRecording reports failures to its caller.
         tracksRef.current.set(id, track);

@@ -5,6 +5,7 @@ import {
   type RecordingTrackStore,
   type RecordingTrackStoreFactory,
 } from '../utils/recordingTrackStore.ts';
+import { RECORDING_INTERRUPTED_MESSAGE } from '../utils/studioRecordingStatus.ts';
 import { getStreamRecordingVideoBitsPerSecond } from '../utils/recordingBitrate.ts';
 import {
   createCaptureTimeline,
@@ -503,7 +504,7 @@ export function useLocalRecording(roomName = 'Studio') {
     recorder.onerror = (e) => {
       console.error(`Recording error for ${source.label}:`, e);
       reportClientError('recording', `A local recording track (${source.kind}) was interrupted.`);
-      setStorageWarning('A recording track was interrupted. Stop and save the available footage.');
+      setStorageWarning(RECORDING_INTERRUPTED_MESSAGE);
     };
 
     const trackRecorder: TrackRecorder = {

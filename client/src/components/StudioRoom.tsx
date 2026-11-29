@@ -204,7 +204,7 @@ import {
 import { buildGuestInviteUrl, buildSecureGuestInviteUrl } from '../utils/inviteLinks.ts';
 import { buildCoHostInviteUrl } from '../utils/inviteTokens.ts';
 import { createCachedTokenSource } from '../utils/presentationRenderToken.ts';
-import { getStudioRecordingStatus } from '../utils/studioRecordingStatus.ts';
+import { getRecordingNotice, getStudioRecordingStatus } from '../utils/studioRecordingStatus.ts';
 import {
   buildLiveSessionSummary,
   getLiveStreamElapsedSeconds,
@@ -1725,16 +1725,16 @@ export function StudioRoom() {
     timer: null,
   });
 
-  useEffect(() => {
-    const warning = programStorageWarning || localStorageWarning || participantStorageWarning;
-    if (warning) addToast(warning, 'warning');
-  }, [programStorageWarning, localStorageWarning, participantStorageWarning, addToast]);
-
   const effectiveAudioEnabled = audioEnabled && Boolean(localStream?.getAudioTracks()[0]?.enabled);
   const effectiveVideoEnabled = videoEnabled && Boolean(localStream?.getVideoTracks()[0]?.enabled);
   const isHostOrCoHost = isStudioOperator(myParticipant);
   const canUseOperatorControls = canUseAdmittedOperatorControls(myParticipant);
   const canControlRecording = canControlStudioRecording(myParticipant);
+  useEffect(() => {
+    const notice = getRecordingNotice([programStorageWarning, localStorageWarning, participantStorageWarning], canControlRecording);
+    if (notice) addToast(notice.message, notice.type);
+  }, [programStorageWarning, localStorageWarning, participantStorageWarning, canControlRecording, addToast]);
+
   const [privateRecoveryReady, setPrivateRecoveryReady] = useState(false);
   const [guestRecoveryAvailable, setGuestRecoveryAvailable] = useState(false);
   const recoveryRoomName = useRef('Studio');

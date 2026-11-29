@@ -1,3 +1,14 @@
+export const RECORDING_INTERRUPTED_MESSAGE = 'A recording track stopped early.';
+
+export function getRecordingNotice(warnings: (string | null)[], canStop: boolean) {
+  if (warnings.includes(RECORDING_INTERRUPTED_MESSAGE)) {
+    const action = canStop ? 'Stop and save this take.' : 'Tell the host so they can stop and save this take.';
+    return { type: 'error' as const, message: `${RECORDING_INTERRUPTED_MESSAGE} ${action}` };
+  }
+  const message = warnings.find(warning => Boolean(warning));
+  return message ? { type: 'warning' as const, message } : null;
+}
+
 export interface StudioRecordingStatusInput {
   mixRecording: boolean;
   mixPaused?: boolean;
