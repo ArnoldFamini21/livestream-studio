@@ -90,6 +90,8 @@ test('corrects a measured fast mix through long interior cues, keeps a real sour
   // placed on the true capture clock, independent of destination timestamps.
   const cues = [4, 44, 75, 90.2, 116];
   const visible = [4, 44, 75, 116 - 0.5 / fast];
+  const rawJitterMs = [0, 2.199, 1.199, 0.599, 0, -7.901, -8.5, -9.201];
+  const receiveJitterMs = [9.4, 9.4, 9.3, 9.5, 11.8, 2.0, 0.1, 0.1];
   let now = 1000, index = 0, acceptedBlocks = 0;
   let mixed: NonNullable<ReturnType<typeof createRecordingMixedAudioSource>>;
   let consumed!: () => void;
@@ -100,7 +102,7 @@ test('corrects a measured fast mix through long interior cues, keeps a real sour
     numberOfFrames = frames;
     sampleRate = Hz;
     timestamp: number;
-    constructor(readonly sequence: number) { this.timestamp = 1e6 + sequence * 10000; }
+    constructor(readonly sequence: number) { this.timestamp = 1e6 + (sequence * 10 + rawJitterMs[sequence % 8]) * 1000; }
     copyTo(plane: Float32Array, { planeIndex }: { planeIndex: number }) {
       const start = this.sequence * frames;
       for (let i = 0; i < frames; i++) {
@@ -115,10 +117,12 @@ test('corrects a measured fast mix through long interior cues, keeps a real sour
     readable = { getReader: () => ({
       read() {
         if (index === 5000) index += 12; // Genuine 120ms outage.
-        if (index === 9000) mixed.pause();
-        if (index === 9050) mixed.resume();
+        if (index === 9000 || index === 9050) {
+          now = 1000 + index * 10 / fast;
+          if (index === 9000) mixed.pause(); else mixed.resume();
+        }
         if (index === 12000) return Promise.resolve({ done: true });
-        now = 1002 + index * 10 / fast;
+        now = 1000 + index * 10 / fast + receiveJitterMs[index % 8];
         if (index < 9000 || index >= 9050) acceptedBlocks++;
         return Promise.resolve({ done: false, value: new Block(index++) });
       },
@@ -180,6 +184,9 @@ test('corrects a measured fast mix through long interior cues, keeps a real sour
   assert.ok(Math.abs(stats.lastMeasuredPpm! - 400) < 0.01);
   assert.ok(stats.outputFrames < stats.inputFrames);
   assert.equal(stats.gaps, 1);
+  assert.equal(stats.firstBlockTimings.length, 32);
+  assert.ok(stats.clockMeasurements < 126, 'compensating timing changes do not reset calibration');
+  assert.equal(stats.finalBlockTimings.length, 8);
   assert.equal(gaps.length, 1);
   assert.ok(Math.abs(gaps[0] - 0.120) < 1 / Hz);
   assert.equal(heard.length, visible.length, 'paused cue stays absent');

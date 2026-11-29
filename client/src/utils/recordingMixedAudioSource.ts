@@ -1,6 +1,7 @@
 import type { AudioEncodingConfig, AudioSample } from 'mediabunny';
 import { RecordingMixClock, recordingMixContext } from '../audio/recordingMixClock.ts';
 import { RecordingMixPcm } from './recordingMixPcm.ts';
+import { RecordingMixContinuity } from './recordingMixContinuity.ts';
 
 type Library = Pick<typeof import('mediabunny'), 'AudioSample' | 'AudioSampleSource'>;
 type AudioProcessor = new (options: { track: MediaStreamTrack; maxBufferSize: number }) => {
@@ -31,8 +32,16 @@ export function createRecordingMixedAudioSource(track: MediaStreamTrack, config:
   let stopping: Promise<void> | null = null;
   let reject!: (reason: unknown) => void;
   const errorPromise = new Promise<never>((_, fail) => { reject = fail; });
-  const clock = new RecordingMixClock(recordingMixContext(track));
+  const context = recordingMixContext(track);
+  const canMeasure = typeof context?.getOutputTimestamp === 'function';
+  const clock = new RecordingMixClock(context);
   const converter = new RecordingMixPcm();
+  type Input = { block: AudioData; stamp: number; arrived: number; capture: ReturnType<RecordingMixClock['capture']> };
+  const continuity = new RecordingMixContinuity<Input>();
+  type BlockTiming = { rawMs: number; arrivedMs: number; frames: number; sampleRate: number };
+  const firstBlockTimings: BlockTiming[] = [];
+  const finalBlockTimings: BlockTiming[] = [];
+  let finalTimingIndex = 0;
   const stats = {
     inputFrames: 0,
     outputFrames: 0,
@@ -55,9 +64,9 @@ export function createRecordingMixedAudioSource(track: MediaStreamTrack, config:
     uncertaintyPpm: null as number | null,
     rateReference: null as 'graph' | 'pcm' | null,
   };
-  let previousSourceEndMs: number | null = null;
   let calibrated = false;
   let newSegment = false;
+  let inputChannels = 0, inputRate = 0;
   let channels = 0, sampleRate = 0;
 
   async function addPcm(data: Float32Array<ArrayBuffer>, frames: number) {
@@ -74,26 +83,22 @@ export function createRecordingMixedAudioSource(track: MediaStreamTrack, config:
     if (tail) await addPcm(tail.data, tail.frames);
   }
 
-  async function writeBlock(block: AudioData, sample: AudioSample, stamp: number, arrived: number) {
+  async function writeBlock({ block, stamp, arrived, capture }: Input, sample: AudioSample, gapMs: number) {
     const frames = block.numberOfFrames;
     const duration = frames * 1000 / block.sampleRate;
-    const gap = previousSourceEndMs === null ? 0 : stamp - previousSourceEndMs;
-    // Destination timestamps are quantized to render quanta. A missing PCM
-    // block produces a full block's step. Split across that discontinuity
-    // rather than estimating a clock rate from an outage or filling it with sound.
-    const discontinuity = previousSourceEndMs !== null && Math.abs(gap) > duration / 2;
-    const formatChanged = sampleRate !== 0 && (sampleRate !== block.sampleRate || channels !== block.numberOfChannels);
-    if (newSegment || discontinuity || formatChanged) {
+    // Bounded timing evidence for the real destination's callback cadence.
+    // No PCM or other identifying media is retained.
+    const timing = { rawMs: block.timestamp / 1000, arrivedMs: arrived, frames, sampleRate: block.sampleRate };
+    if (firstBlockTimings.length < 32) firstBlockTimings.push(timing);
+    finalBlockTimings[finalTimingIndex] = timing;
+    finalTimingIndex = (finalTimingIndex + 1) % 8;
+    if (gapMs) {
       await finishInterval();
       clock.reset();
-      if (discontinuity) {
-        stats.gaps++;
-        stats.forwardGapMs += Math.max(0, gap);
-        if (calibrated) stats.outputEndMs! += Math.max(0, gap);
-      }
-      newSegment = false;
+      stats.gaps++;
+      stats.forwardGapMs += Math.max(0, gapMs);
+      if (calibrated) stats.outputEndMs! += Math.max(0, gapMs);
     }
-    previousSourceEndMs = stamp + duration;
     channels = block.numberOfChannels;
     sampleRate = block.sampleRate;
     stats.inputFrames += frames;
@@ -107,7 +112,7 @@ export function createRecordingMixedAudioSource(track: MediaStreamTrack, config:
     stats.lastSourceEndMs = block.timestamp / 1000 + duration;
     stats.lastBlockFrames = frames;
     stats.lastBlockArrivedMs = arrived;
-    const rate = clock.observe(frames, sampleRate, arrived);
+    const rate = clock.observe(frames, sampleRate, arrived, capture);
     if (rate !== null) {
       calibrated = true;
       stats.lastMeasuredPpm = (rate - 1) * 1e6;
@@ -129,12 +134,29 @@ export function createRecordingMixedAudioSource(track: MediaStreamTrack, config:
     }
   }
 
+  async function writeNext() {
+    const { value, gapMs } = continuity.shift();
+    let sample: AudioSample | undefined;
+    try {
+      sample = new library.AudioSample(value.block);
+      await writeBlock(value, sample, gapMs);
+    } finally {
+      if (sample) sample.close();
+      else value.block.close();
+    }
+  }
+
+  async function drain() {
+    while (continuity.length) await writeNext();
+    await finishInterval();
+  }
+
   async function read(mapFirst: (seconds: number) => number, ready: Promise<void>) {
     try {
       while (!stopped) {
         const { done, value: block } = await reader.read();
         if (done) break;
-        let sample: AudioSample | undefined;
+        let transferred = false;
         try {
           if (stopped) continue;
           const rawMs = block.timestamp / 1000;
@@ -145,25 +167,38 @@ export function createRecordingMixedAudioSource(track: MediaStreamTrack, config:
             offsetMs = Math.max(0, mapFirst(first / 1000) * 1000 - pausedMs) - rawMs;
           }
           const stamp = rawMs + offsetMs;
-          sample = new library.AudioSample(block);
+          const capture = clock.capture(arrived);
+          const formatChanged = inputRate !== 0 && (inputRate !== block.sampleRate || inputChannels !== block.numberOfChannels);
+          const separate = newSegment || formatChanged;
+          newSegment = false;
+          inputRate = block.sampleRate;
+          inputChannels = block.numberOfChannels;
           // Reserve this complete block at intake, even if Stop is requested
           // while the output starts or the encoder is working on its samples.
           await ready;
-          await writeBlock(block, sample, stamp, arrived);
+          if (separate) {
+            await drain();
+            clock.reset();
+            continuity.reset();
+          }
+          continuity.push({ block, stamp, arrived, capture }, stamp, block.numberOfFrames * 1000 / block.sampleRate);
+          transferred = true;
+          if (!canMeasure || continuity.ready) await writeNext();
         } finally {
-          if (sample) sample.close();
-          else block.close();
+          if (!transferred) block.close();
         }
       }
-      await finishInterval();
+      await drain();
     } finally {
+      while (continuity.length) continuity.shift().value.block.close();
       reader.releaseLock();
     }
   }
 
   return {
     source, errorPromise, startedAt,
-    stats: () => ({ ...stats, clockMeasurements: clock.measurements }),
+    stats: () => ({ ...stats, clockMeasurements: clock.measurements, firstBlockTimings: firstBlockTimings.slice(),
+      finalBlockTimings: [...finalBlockTimings.slice(finalTimingIndex), ...finalBlockTimings.slice(0, finalTimingIndex)] }),
     start(mapFirst: (seconds: number) => number, ready: Promise<void>) {
       reading = read(mapFirst, ready).catch(reject);
     },

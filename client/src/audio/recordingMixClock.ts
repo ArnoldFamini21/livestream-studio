@@ -47,39 +47,42 @@ export class RecordingMixClock {
   reset() {
     this.points.length = 0;
     this.inputSeconds = 0;
-    this.lastRead = -Infinity;
     this.rate = null;
     this.uncertaintyPpm = null;
     this.rateReference = null;
   }
 
-  private invalidate(now: number) {
+  private invalidate() {
     this.reset();
-    this.lastRead = now;
     return null;
   }
 
-  observe(frames: number, sampleRate: number, now: number): number | null {
-    this.inputSeconds += frames / sampleRate;
+  capture(now: number): Pick<Point, 'page' | 'graph'> | false | null {
     if (!this.context || this.context.state !== 'running' || typeof this.context.getOutputTimestamp !== 'function') {
-      if (this.points.length) this.reset();
       return null;
     }
-    if (now - this.lastRead < SAMPLE_INTERVAL_MS) return this.rate;
+    if (now - this.lastRead < SAMPLE_INTERVAL_MS) return false;
     this.lastRead = now;
     let pair: AudioTimestamp;
-    try { pair = this.context.getOutputTimestamp(); } catch { return this.invalidate(now); }
+    try { pair = this.context.getOutputTimestamp(); } catch { return null; }
     const { performanceTime, contextTime } = pair;
     if (performanceTime === undefined || contextTime === undefined || !Number.isFinite(performanceTime)
       || !Number.isFinite(contextTime) || performanceTime <= 0 || contextTime <= 0
       || performanceTime > performance.now() || Math.abs(now - performanceTime) > SAMPLE_INTERVAL_MS) {
-      return this.invalidate(now);
+      return null;
     }
-    const point = { page: performanceTime / 1000, graph: contextTime, pcm: this.inputSeconds };
+    return { page: performanceTime / 1000, graph: contextTime };
+  }
+
+  observe(frames: number, sampleRate: number, now: number, capture = this.capture(now)): number | null {
+    this.inputSeconds += frames / sampleRate;
+    if (capture === false) return this.rate;
+    if (!capture) return this.invalidate();
+    const point = { ...capture, pcm: this.inputSeconds };
     const prev = this.points.at(-1);
     if (prev && (point.page <= prev.page || point.graph <= prev.graph || point.page - prev.page > 3
       || Math.abs((point.graph - prev.graph) - (point.page - prev.page)) > 0.05)) {
-      return this.invalidate(now);
+      return this.invalidate();
     }
     this.points.push(point);
     this.measurements++;
@@ -88,7 +91,7 @@ export class RecordingMixClock {
     const graph = fit(this.points, 'graph'), pcm = fit(this.points, 'pcm');
     // A discontinuity or a stalled reader is not a hardware clock rate.
     if (Math.abs(graph.slope - 1) > MAX_MIX_CLOCK_RATE_ERROR || Math.abs(pcm.slope - 1) > MAX_MIX_CLOCK_RATE_ERROR) {
-      return this.invalidate(now);
+      return this.invalidate();
     }
     const agree = Math.abs(graph.slope - pcm.slope) <= graph.uncertainty + pcm.uncertainty;
     const measured = agree && graph.uncertainty < pcm.uncertainty ? graph : pcm;
