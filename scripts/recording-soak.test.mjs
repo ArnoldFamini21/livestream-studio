@@ -116,3 +116,31 @@ test("recording soak compares bytes at exact recorder chunk boundaries", async (
   altered[6] ^= 1;
   assert.equal(await verifyRecordingChunks([altered], checksums), null);
 });
+
+test("native integrity permits exactly one AAC priming edit and detects changed media", async () => {
+  const { verifyAacPrimingEdit } = await import("../e2e/recording-checksums.mjs");
+  const words = (...values) => {
+    const bytes = Buffer.alloc(values.length * 4);
+    values.forEach((n, index) => bytes.writeUInt32BE(n, index * 4));
+    return bytes;
+  };
+  const box = (tag, ...children) => {
+    const content = Buffer.concat(children);
+    return Buffer.concat([words(content.length + 8), Buffer.from(tag), content]);
+  };
+  const audio = box("mdia", box("hdlr", words(0, 0, 0x736f756e)));
+  const edit = box("edts", box("elst", words(0, 1, 0, 2112, 65536)));
+  const media = box("mdat", Buffer.from([17, 18, 19, 20]));
+  const build = (edited, payload = media) => Buffer.concat([box("moov", box("trak", ...(edited ? [edit] : []), audio)), payload]);
+  const original = build(false);
+  const corrected = build(true);
+  assert.deepEqual(verifyAacPrimingEdit(original, original), { samples: 0 });
+  assert.deepEqual(verifyAacPrimingEdit(original, corrected), { samples: 2112 });
+  const altered = Buffer.from(corrected);
+  altered[altered.length - 1] ^= 1;
+  assert.equal(verifyAacPrimingEdit(original, altered), null);
+  const wrongRate = Buffer.from(corrected);
+  wrongRate.writeUInt32BE(0, wrongRate.indexOf("elst") + 20);
+  assert.equal(verifyAacPrimingEdit(original, wrongRate), null);
+  assert.equal(verifyAacPrimingEdit(corrected, original), null);
+});

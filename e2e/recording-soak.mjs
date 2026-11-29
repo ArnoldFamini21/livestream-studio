@@ -9,12 +9,13 @@
  * code. Artifacts include original recorder checksums, received files and metrics.
  */
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { mkdir, rename, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { startHarness, createStudio, joinStudio, admitGuest, stageGuest, eventually, screenshot, repoRoot } from "./harness.mjs";
 import { probeRecording } from "./recording-metrics.mjs";
-import { verifyRecordingChunks } from "./recording-checksums.mjs";
+import { verifyAacPrimingEdit, verifyRecordingChunks } from "./recording-checksums.mjs";
 import { observeCaptureResources } from "./recording-resources.mjs";
 import { startSeatTrace, stopSeatTrace } from "./recording-trace.mjs";
 
@@ -133,8 +134,18 @@ function installObserver({ folder, useVp8Fallback, h264MimeType, programMimeType
     let hashing = Promise.resolve();
     let pendingHashBytes = 0;
     recorder.addEventListener("start", () => { row.started = performance.now(); });
-    recorder.addEventListener("dataavailable", ({ data }) => {
+    const nativeChunks = [];
+    if (pipeline === "media-recorder") {
+      // Capture native input even if the product suppresses this event before
+      // replacing its initialization segment. Subsequent media must survive intact.
+      recorder.addEventListener("dataavailable", event => {
+        if (event.isTrusted && event.data.size) nativeChunks.push(event.data);
+      }, true);
+    }
+    const observeChunk = ({ data }) => {
       if (!data.size) return;
+      const original = pipeline === "media-recorder" ? nativeChunks.shift() : null;
+      if (pipeline === "media-recorder" && !original) state.errors.push(`Recorder ${row.id} emitted a chunk without native input`);
       row.chunks += 1;
       row.bytes += data.size;
       const at = performance.now();
@@ -149,19 +160,35 @@ function installObserver({ folder, useVp8Fallback, h264MimeType, programMimeType
       // Only one original capture chunk per recorder is read at a time.
       // Native hashing avoids sending the media itself through Playwright.
       hashing = hashing.then(async () => {
-        const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", await data.arrayBuffer()));
+        const outputBytes = new Uint8Array(await data.arrayBuffer());
+        if (original && original !== data) {
+          const originalBytes = new Uint8Array(await original.arrayBuffer());
+          const verified = window.__verifyAacPrimingEdit(originalBytes, outputBytes);
+          if (!verified) throw new Error(`Recorder ${row.id} changed native bytes outside the AAC priming edit`);
+          if (verified.samples) {
+            const nativeHash = new Uint8Array(await crypto.subtle.digest("SHA-256", originalBytes));
+            row.aacPrimingEdit = { nativeBytes: original.size, outputBytes: data.size, samples: verified.samples,
+              nativeSha256: Array.from(nativeHash, byte => byte.toString(16).padStart(2, "0")).join("") };
+          }
+        }
+        const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", outputBytes));
         const sha256 = Array.from(digest, byte => byte.toString(16).padStart(2, "0")).join("");
         row.chunkChecksums.push({ bytes: data.size, sha256 });
       }).catch(error => state.errors.push(String(error))).finally(() => { pendingHashBytes -= data.size; });
-    });
-    recorder.addEventListener("stop", () => {
+    };
+    const observeStop = () => {
+      if (nativeChunks.length) state.errors.push(`Recorder ${row.id} ended with ${nativeChunks.length} native chunks undelivered`);
       row.stopped = performance.now();
       performance.mark(`soak:stopped:${markSuffix}`);
       void hashing.then(() => { row.flushed = true; });
-    });
+    };
 
     const start = recorder.start;
     recorder.start = function (...args) {
+      // Attach to the fully prepared recorder before the first native byte.
+      // These listeners now see the same finalized events as storage and transfer.
+      recorder.addEventListener("dataavailable", observeChunk);
+      recorder.addEventListener("stop", observeStop);
       row.startRequested = performance.now();
       performance.mark(`soak:start:${markSuffix}`);
       const program = row.settings.some(track => track.kind === "video" && track.width === 1920 && track.height === 1080);
@@ -285,6 +312,7 @@ async function instrument(context, name, folder = false) {
       (result.consoleWarnings ||= []).push({ participant: name, type: message.type(), message: message.text() });
     }
   }));
+  await context.addInitScript({ content: "window.__verifyAacPrimingEdit = " + verifyAacPrimingEdit.toString() + ";" });
   await context.addInitScript(installObserver, { folder, useVp8Fallback, h264MimeType, programMimeType, meshProbe });
   await context.addInitScript(observeCaptureResources);
 }
@@ -331,11 +359,22 @@ async function exportFile(page, relative, openObjectUrl, argument) {
   const target = path.join(artifactDir, "received", relative);
   await mkdir(path.dirname(target), { recursive: true });
   // Chromium streams disk-backed data without copying recording bytes through CDP.
-  const downloaded = page.waitForEvent("download", { timeout: 30_000 });
-  void downloaded.catch(() => {});
   const objectUrl = await page.evaluate(openObjectUrl, argument);
+  const filename = `studio-evidence-${randomUUID()}${path.extname(relative)}`;
   try {
-    await (await downloaded).saveAs(target);
+    const [download] = await Promise.all([
+      page.waitForEvent("download", {
+        predicate: item => item.suggestedFilename() === filename,
+        timeout: 30_000,
+      }),
+      page.evaluate(({ objectUrl, filename }) => {
+        const link = document.createElement("a");
+        link.href = objectUrl;
+        link.download = filename;
+        link.click();
+      }, { objectUrl, filename }),
+    ]);
+    await download.saveAs(target);
   } finally {
     await page.evaluate(url => URL.revokeObjectURL(url), objectUrl).catch(() => {});
   }
@@ -348,11 +387,7 @@ function exportFolderFile(page, relative) {
     const parts = relative.split("/");
     for (const part of parts.slice(0, -1)) directory = await directory.getDirectoryHandle(part);
     const file = await (await directory.getFileHandle(parts.at(-1))).getFile();
-    const link = document.createElement("a");
-    link.href = URL.createObjectURL(file);
-    link.download = file.name;
-    link.click();
-    return link.href;
+    return URL.createObjectURL(file);
   }, relative);
 }
 
@@ -377,11 +412,7 @@ async function inspectUnfinishedTracks(page, entries, sources) {
           if (Number(name.slice(0, 6)) !== i + 1) throw new Error('A checkpoint is missing.');
           parts.push(await (await directory.getFileHandle(name)).getFile());
         }
-        const link = document.createElement('a');
-        link.href = URL.createObjectURL(new Blob(parts));
-        link.download = relative.split('/').pop().slice(0, -6);
-        link.click();
-        return link.href;
+        return URL.createObjectURL(new Blob(parts));
       }, entry.path);
       for (const source of candidates) {
         const sha256 = await verifyRecordingChunks(createReadStream(file), source.chunkChecksums);
@@ -423,7 +454,7 @@ async function browserLocalTracks() {
 }
 
 function exportBrowserLocalFile(page, track) {
-  return exportFile(page, track.path, async ({ id, mimeType, fileName }) => {
+  return exportFile(page, track.path, async ({ id, mimeType }) => {
     const root = await (await navigator.storage.getDirectory()).getDirectoryHandle("studio-recording-recovery");
     const directory = await root.getDirectoryHandle(id);
     const names = [];
@@ -433,12 +464,8 @@ function exportBrowserLocalFile(page, track) {
     names.sort();
     const chunks = [];
     for (const name of names) chunks.push(await (await directory.getFileHandle(name)).getFile());
-    const link = document.createElement("a");
-    link.href = URL.createObjectURL(new Blob(chunks, { type: mimeType }));
-    link.download = fileName;
-    link.click();
-    return link.href;
-  }, { id: track.id, mimeType: track.mimeType, fileName: path.basename(track.path) });
+    return URL.createObjectURL(new Blob(chunks, { type: mimeType }));
+  }, { id: track.id, mimeType: track.mimeType });
 }
 
 try {
@@ -599,8 +626,8 @@ try {
   await Promise.all(pages.map(page => page.waitForFunction(() => window.__soak.recorders.every(row => row.started === null || (row.stopped !== null && row.flushed)), undefined, { timeout: 120_000, polling: 500 })));
   await finishSeatTraces();
   const sourceCaptures = (await Promise.all(pages.map((page, index) => page.evaluate(name =>
-    window.__soak.recorders.filter(row => row.chunks > 0).map(({ id, mimeType, pipeline, cameraSource, usesOwnedCameraFrames, kinds, bytes, chunks, chunkChecksums }) => ({
-      name, id, mimeType, pipeline, cameraSource, usesOwnedCameraFrames, kinds, bytes, chunks, chunkChecksums,
+    window.__soak.recorders.filter(row => row.chunks > 0).map(({ id, mimeType, pipeline, cameraSource, usesOwnedCameraFrames, kinds, bytes, chunks, chunkChecksums, aacPrimingEdit }) => ({
+      name, id, mimeType, pipeline, cameraSource, usesOwnedCameraFrames, kinds, bytes, chunks, chunkChecksums, aacPrimingEdit,
     })), seatNames[index])))).flat();
   for (const source of sourceCaptures) {
     assert.equal(source.chunkChecksums.length, source.chunks, `${source.name} recorder ${source.id}: every chunk was hashed`);
@@ -682,28 +709,29 @@ try {
         break;
       }
     }
-    assert.ok(matching, `${track.label} is byte-identical to its original recorder chunks`);
+    // Preserve the other six files and their timing evidence if one checksum fails.
+    if (!matching) result.errors.push(`${track.label}: saved bytes differ from the original recorder chunks`);
     // Capture runs an extra half second to allow endpoint packet quantization;
     // every encoded stream still must cover the full requested duration.
     const evidence = {
       ...track, file, sha256: digest,
-      source: { participant: matching.name, recorder: matching.id, pipeline: matching.pipeline, cameraSource: matching.cameraSource, usesOwnedCameraFrames: matching.usesOwnedCameraFrames, bytes: matching.bytes },
+      source: matching ? { participant: matching.name, recorder: matching.id, pipeline: matching.pipeline, cameraSource: matching.cameraSource, usesOwnedCameraFrames: matching.usesOwnedCameraFrames, bytes: matching.bytes } : null,
     };
-    if (expectWebCodecs && (track.origin === "program" || (track.origin === "host" && track.kind === "iso"))) {
-      assert.equal(matching.pipeline, "webcodecs", `${track.label} must be captured with the studio WebCodecs encoder`);
-    }
-    if (expectOwnedCameraFrames && (track.kind === "iso" || track.origin === "program")) {
-      assert.equal(matching.usesOwnedCameraFrames, track.kind === "iso", `${name} ${track.label} must use the selected video frame ownership`);
-    }
     try {
       const expectedVideoSize = track.origin === "program" ? { width: 1920, height: 1080 }
         : track.kind === "iso" ? { width: 1280, height: 720 } : undefined;
       evidence.metrics = await probeRecording(file, { minimumSeconds: requestedSeconds, expectedVideoSize, maxEndpointOffsetMs: 40 });
-      if (expectPacedCamera && track.kind === "iso") {
+      if (matching && expectWebCodecs && (track.origin === "program" || (track.origin === "host" && track.kind === "iso"))) {
+        assert.equal(matching.pipeline, "webcodecs", `${track.label} must be captured with the studio WebCodecs encoder`);
+      }
+      if (matching && expectOwnedCameraFrames && (track.kind === "iso" || track.origin === "program")) {
+        assert.equal(matching.usesOwnedCameraFrames, track.kind === "iso", `${name} ${track.label} must use the selected video frame ownership`);
+      }
+      if (matching && expectPacedCamera && track.kind === "iso") {
         assert.ok(["processor", "playback"].includes(matching.cameraSource?.mode), `${track.label} must use the paced camera capture path`);
       }
       const hardwareProgram = expectProgramHardware && track.origin === "program" && result.programHardware?.available;
-      if (expectedVideoSize && (expectPacedCamera || h264MimeType || expectWebCodecsH264 && matching.pipeline === "webcodecs" || hardwareProgram)) {
+      if (expectedVideoSize && (expectPacedCamera || h264MimeType || expectWebCodecsH264 && matching?.pipeline === "webcodecs" || hardwareProgram)) {
         const video = evidence.metrics.timelines.find(stream => stream.kind === "video");
         assert.equal(video?.codec, "h264", "Encoded H.264 video");
         if (hardwareProgram) assert.equal(video.codecTag, "avc3", "Program MP4 preserves in-band H.264 configuration");
