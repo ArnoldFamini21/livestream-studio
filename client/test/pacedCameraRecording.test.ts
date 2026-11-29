@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import test, { type TestContext } from 'node:test';
-import { preparePacedCameraRecorder } from '../src/utils/pacedCameraRecording.ts';
+import { preparePacedCameraInput, preparePacedCameraRecorder } from '../src/utils/pacedCameraRecording.ts';
 
 class Track extends EventTarget {
   enabled = true;
@@ -88,6 +88,7 @@ function fixture(t: TestContext, processor = true) {
     camera, microphone, output, frames, closes, modes, push,
     cancelled: () => cancelled, playbackStarts: () => playbackStarts, failDraw: () => { failDraw = true; },
     end: () => controller.close(),
+    stream: new Stream([camera, microphone]) as unknown as MediaStream,
     prepare: () => preparePacedCameraRecorder(new Stream([camera, microphone]) as unknown as MediaStream, 8_500_000, 128_000),
   };
 }
@@ -180,5 +181,82 @@ test('browsers without main-thread frame access use camera playback and keep the
     assert.deepEqual(f.frames, ['playback']);
   } finally { take.cleanup(); }
   assert.equal(f.output.stops, 1);
+  assert.equal(f.camera.stops + f.microphone.stops, 0);
+});
+
+test('the flushable camera recorder receives the canvas and device microphone, with a retained raw-camera identity', async t => {
+  const f = fixture(t);
+  const take = await preparePacedCameraInput(f.stream, async input => {
+    assert.equal(input.getVideoTracks()[0], f.output);
+    assert.equal(input.getAudioTracks()[0], f.microphone);
+    return new MediaRecorder(input);
+  }, 'streaming');
+  assert.ok(take);
+  assert.deepEqual(f.modes, ['processor']);
+  assert.equal(f.playbackStarts(), 0);
+  take.cleanup();
+  assert.equal(f.output.stops, 1);
+  assert.equal(f.camera.stops + f.microphone.stops, 0);
+});
+
+test('when asynchronous encoder preparation fails, only the sampled canvas and its reader are closed', async t => {
+  const f = fixture(t);
+  const take = await preparePacedCameraInput(f.stream, async () => null, 'streaming');
+  assert.equal(take, null);
+  assert.equal(f.cancelled(), 1);
+  assert.equal(f.output.stops, 1);
+  assert.equal(f.camera.stops + f.microphone.stops, 0);
+});
+
+test('streaming pause preserves the sample clock while withholding every paused camera picture', async t => {
+  const f = fixture(t);
+  const take = await preparePacedCameraInput(f.stream, async input => new MediaRecorder(input), 'streaming');
+  assert.ok(take);
+  take.recorder.start();
+  f.push(200);
+  await nextTurn();
+  take.recorder.pause();
+  for (const stamp of [300, 400, 500]) f.push(stamp);
+  await nextTurn();
+  take.recorder.resume();
+  f.push(600);
+  await nextTurn();
+  assert.deepEqual(f.frames, [100, 200, 'black', 'black', 'black', 600]);
+  assert.equal(f.output.requests, 6);
+  assert.deepEqual(f.closes, [100, 200, 300, 400, 500, 600]);
+  take.recorder.pause();
+  f.camera.readyState = 'ended';
+  f.camera.dispatchEvent(new Event('ended'));
+  await nextTurn();
+  assert.equal(take.recorder.state, 'inactive');
+  assert.equal(f.output.stops, 1);
+  assert.equal(f.microphone.stops, 0);
+});
+
+test('the flushable profile requires genuinely fresh frames and releases the reader when the device disappears during setup', async t => {
+  const f = fixture(t);
+  const preparing = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const take = preparePacedCameraInput(f.stream, async input => {
+    preparing.resolve();
+    await release.promise;
+    return new MediaRecorder(input);
+  }, 'streaming');
+  await preparing.promise;
+  f.camera.readyState = 'ended';
+  f.camera.dispatchEvent(new Event('ended'));
+  release.resolve();
+  assert.equal(await take, null);
+  assert.deepEqual(f.modes, []);
+  assert.equal(f.output.stops, 1);
+  assert.equal(f.microphone.stops, 0);
+});
+
+test('unsupported flushable camera capture falls back to the normal recorder without starting a playback sampler', async t => {
+  const f = fixture(t, false);
+  const build = t.mock.fn((input: MediaStream) => new MediaRecorder(input));
+  assert.equal(await preparePacedCameraInput(f.stream, build, 'streaming'), null);
+  assert.equal(build.mock.callCount(), 0);
+  assert.equal(f.playbackStarts(), 0);
   assert.equal(f.camera.stops + f.microphone.stops, 0);
 });

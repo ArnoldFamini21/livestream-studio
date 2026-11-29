@@ -55,7 +55,7 @@ const PROGRAM_HARDWARE_MIME = "video/mp4;codecs=avc3.640028,mp4a.40.2";
 assert.ok(!expectProgramHardware || (!programMimeType && !useVp8Fallback && !useH264Fallback), "The hardware program build requires the product's own MIME selection");
 const expectWebCodecsOpus = process.env.VITE_RECORDING_ENCODER === "webcodecs-h264-opus";
 const expectWebCodecsH264 = expectWebCodecsOpus || process.env.VITE_RECORDING_ENCODER === "webcodecs-h264";
-const expectOwnedCameraFrames = expectWebCodecsOpus || process.env.VITE_RECORDING_ENCODER === "webcodecs-owned";
+const expectOwnedCameraFrames = process.env.VITE_RECORDING_ENCODER === "webcodecs-owned";
 const expectWebCodecs = expectWebCodecsH264 || expectOwnedCameraFrames || process.env.SOAK_EXPECT_WEBCODECS === "1" || process.env.VITE_RECORDING_ENCODER === "webcodecs";
 assert.ok(!expectWebCodecs || (!useVp8Fallback && !useH264Fallback), "Encoder comparisons require native MediaRecorder");
 assert.ok(!expectNativeDrain || (!useVp8Fallback && !useH264Fallback), "Native drain comparison requires the product codec selection");
@@ -713,17 +713,6 @@ try {
     resources: window.__captureResources,
   }), seatNames[index])));
   result.diagnostics = diagnostics;
-  // Chrome's capture counters distinguish missing camera frames from frames
-  // intentionally skipped by a sink. Collect them after Stop to avoid affecting capture.
-  result.browserFrameDrops = [];
-  for (const [index, page] of (shareBrowserProcess ? pages.slice(0, 1) : pages).entries()) {
-    const cdp = await page.context().newCDPSession(page);
-    try {
-      const { histograms } = await cdp.send("Browser.getHistograms", { query: "FrameDrop" });
-      result.browserFrameDrops.push({ participant: seatNames[index], histograms: histograms.filter(row => row.count > 0) });
-    } catch { /* Capture histograms are optional browser diagnostics. */ }
-    finally { await cdp.detach(); }
-  }
   if (expectNativeDrain) {
     const completed = diagnostics.flatMap(seat => seat.recorders.filter(row => row.stopped !== null));
     const video = completed.filter(row => row.kinds.includes("video"));
@@ -801,8 +790,9 @@ try {
       if (matching && expectOwnedCameraFrames && (track.kind === "iso" || track.origin === "program")) {
         assert.equal(matching.usesOwnedCameraFrames, track.kind === "iso", `${name} ${track.label} must use the selected video frame ownership`);
       }
-      if (matching && expectPacedCamera && track.kind === "iso") {
-        assert.ok(["processor", "playback"].includes(matching.cameraSource?.mode), `${track.label} must use the paced camera capture path`);
+      if (matching && (expectPacedCamera || expectWebCodecsOpus) && track.kind === "iso") {
+        const modes = expectWebCodecsOpus ? ["processor"] : ["processor", "playback"];
+        assert.ok(modes.includes(matching.cameraSource?.mode), `${track.label} must use the paced camera capture path`);
       }
       const hardwareProgram = expectProgramHardware && track.origin === "program" && result.programHardware?.available;
       if (expectedVideoSize && (expectPacedCamera || h264MimeType || expectWebCodecsH264 && matching?.pipeline === "webcodecs" || hardwareProgram)) {

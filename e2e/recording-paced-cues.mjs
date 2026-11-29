@@ -119,6 +119,7 @@ function installCueSource({ checkControls }) {
       width, height, frameRate, canvas: 'canvas' in track, mimeType: recorder.mimeType, started: false, pipeline,
       deviceMicrophone: microphoneInputs.has(stream.getAudioTracks()[0]?.id), ownedCameraFrames: recorder.usesOwnedCameraFrames === true,
     };
+    recorder.addEventListener('studio-recording-camera-source', ({ detail }) => { row.cameraSource = detail.mode; });
     state.recorders.push(row);
     recorder.addEventListener('start', () => { row.started = true; }, { once: true });
   }
@@ -183,7 +184,7 @@ try {
   const programRecorder = report.recorders.find(record => record.started && record.width === 1920 && record.height === 1080);
   assert.ok(camera?.deviceMicrophone, 'Expected the 720p isolated camera with the original device microphone.');
   if (streamingOpus) {
-    assert.ok(camera.ownedCameraFrames && !programRecorder?.ownedCameraFrames, 'Only isolated cameras should copy the source frames.');
+    assert.ok(camera.canvas && camera.cameraSource === 'processor' && !camera.ownedCameraFrames, 'The isolated camera must release each source frame to its recording canvas.');
     assert.ok([camera, programRecorder].every(record => record?.pipeline === 'webcodecs' && /avc1,opus/i.test(record.mimeType)),
       'Both saved pictures must come from the Studio H.264/Opus encoder.');
   } else {

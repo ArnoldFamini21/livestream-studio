@@ -1,5 +1,4 @@
 import { VIDEO_WEBM_MEDIA_RECORDER_TYPES } from './recordingMimeTypes.ts';
-import { getOriginalRecordingMicrophone } from './audioEnhancement.ts';
 export { prepareProgramHardwareRecorder } from './programHardwareRecording.ts';
 import type { StreamingWebCodecsRecorder } from './streamingWebCodecsRecorder.ts';
 
@@ -67,13 +66,8 @@ export async function preparePrimaryRecordingRecorder(
   if (!profile || stream.getVideoTracks().length !== 1 || stream.getAudioTracks().length !== 1) return null;
   try {
     const { prepareStreamingWebCodecsRecorder } = await import('./streamingWebCodecsRecorder.ts');
-    if (isCamera && useFlushableOpusRecording) {
-      const [audio] = stream.getAudioTracks();
-      const microphone = getOriginalRecordingMicrophone(audio);
-      if (microphone !== audio) stream = new MediaStream([...stream.getVideoTracks(), microphone]);
-    }
     const recorder = await prepareStreamingWebCodecsRecorder(stream, {
-      profile, videoBitsPerSecond, audioBitsPerSecond, copyCameraFrames: isCamera && (encoder === 'webcodecs-owned' || useFlushableOpusRecording),
+      profile, videoBitsPerSecond, audioBitsPerSecond, copyCameraFrames: isCamera && encoder === 'webcodecs-owned',
     });
     if (recorder) window.dispatchEvent(new CustomEvent('studio-recording-recorder', { detail: { recorder, stream } }));
     return recorder;

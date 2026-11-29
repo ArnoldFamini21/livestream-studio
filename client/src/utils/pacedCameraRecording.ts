@@ -18,7 +18,7 @@ interface FrameProcessor {
  * queue and releases the camera buffer before asking for the next one. */
 function captureCameraFrames(
   camera: MediaStreamTrack, canvas: HTMLCanvasElement, context: CanvasRenderingContext2D,
-  paused: () => boolean, onEnded: () => void,
+  frameAction: () => 'capture' | 'black' | 'skip', onEnded: () => void,
 ): CameraCapture | null {
   const Processor = (globalThis as typeof globalThis & { MediaStreamTrackProcessor?: FrameProcessor }).MediaStreamTrackProcessor;
   if (!Processor) return null;
@@ -44,7 +44,7 @@ function captureCameraFrames(
     noFrame = () => reject(new Error('Camera did not deliver a frame'));
   });
   const paintBlack = () => {
-    if (stopped || paused()) return;
+    if (stopped || frameAction() === 'skip') return;
     context.fillStyle = 'black';
     context.fillRect(0, 0, canvas.width, canvas.height);
     output.requestFrame();
@@ -60,8 +60,9 @@ function captureCameraFrames(
         try {
           if (stopped || frame.timestamp <= lastTimestamp) continue;
           lastTimestamp = frame.timestamp;
-          if (paused()) continue;
-          if (!camera.enabled || camera.muted || camera.readyState !== 'live') paintBlack();
+          const action = frameAction();
+          if (action === 'skip') continue;
+          if (action === 'black' || !camera.enabled || camera.muted || camera.readyState !== 'live') paintBlack();
           else {
             context.drawImage(frame, 0, 0, canvas.width, canvas.height);
             output.requestFrame();
@@ -157,9 +158,25 @@ export async function preparePacedCameraRecorder(stream: MediaStream, videoBitsP
   prewarmNativeAacPriming(microphone, audioBitsPerSecond);
   const mimeType = await selectProgramHardwareMimeType(stream, videoBitsPerSecond);
   if (!mimeType) return null;
-  const [camera] = stream.getVideoTracks();
+  return preparePacedCameraInput(stream, input => correctNativeAacPriming(new MediaRecorder(input, {
+    mimeType, videoBitsPerSecond, audioBitsPerSecond, videoKeyFrameIntervalDuration: 1000,
+  } as MediaRecorderOptions)), 'native');
+}
+
+interface CameraRecorder extends EventTarget { readonly state: RecordingState; stop(): void }
+
+/** The local camera remains owned by the call. Both recorder implementations
+ * receive the sampled canvas and the gated, original device microphone. */
+export async function preparePacedCameraInput<T extends CameraRecorder>(
+  stream: MediaStream,
+  prepare: (input: MediaStream) => T | null | Promise<T | null>,
+  recorderKind: 'native' | 'streaming',
+): Promise<{ recorder: T; cleanup(): void } | null> {
+  const [camera, extraCamera] = stream.getVideoTracks();
+  const [audio, extraAudio] = stream.getAudioTracks();
+  if (!camera || !audio || extraCamera || extraAudio || camera.readyState !== 'live' || audio.readyState !== 'live') return null;
   const { width, height, frameRate: reportedFrameRate = 30 } = camera.getSettings();
-  if (!width || !height || !(reportedFrameRate > 0 && reportedFrameRate <= 30.05)) return null;
+  if (!width || !height || !(reportedFrameRate > 0) || (recorderKind === 'native' && reportedFrameRate > 30.05)) return null;
   const frameRate = Math.min(30, reportedFrameRate);
 
   const canvas = document.createElement('canvas');
@@ -168,10 +185,18 @@ export async function preparePacedCameraRecorder(stream: MediaStream, videoBitsP
   const context = canvas.getContext('2d', { alpha: false, desynchronized: true });
   if (!context || typeof canvas.captureStream !== 'function') return null;
   let capture: CameraCapture | null = null;
-  let recorder: MediaRecorder | undefined;
+  let recorder: T | null = null;
+  let started = false;
   let cameraEnded = false;
   try {
-    capture = captureCameraFrames(camera, canvas, context, () => recorder?.state === 'paused', () => {
+    capture = captureCameraFrames(camera, canvas, context, () => {
+      if (started && recorder?.state === 'inactive') return 'skip';
+      // The streaming sources subtract timestamp deltas while paused. A black
+      // sample for each arriving camera frame advances that clock without
+      // making the paused picture available to the recorder.
+      if (recorder?.state === 'paused') return recorderKind === 'streaming' ? 'black' : 'skip';
+      return 'capture';
+    }, () => {
       cameraEnded = true;
       if (recorder && recorder.state !== 'inactive') recorder.stop();
     });
@@ -181,15 +206,15 @@ export async function preparePacedCameraRecorder(stream: MediaStream, videoBitsP
     }
     const mode = capture ? 'processor' : 'playback';
     if (!capture) {
+      if (recorderKind === 'streaming') return null;
       capture = captureCameraPlayback(camera, canvas, context, frameRate);
       await waitForCapture(capture);
     }
     if (cameraEnded || camera.readyState !== 'live') { capture.stop(); return null; }
-    recorder = new MediaRecorder(new MediaStream([capture.output, microphone]), {
-      mimeType, videoBitsPerSecond, audioBitsPerSecond, videoKeyFrameIntervalDuration: 1000,
-    } as MediaRecorderOptions);
-    correctNativeAacPriming(recorder);
+    recorder = await prepare(new MediaStream([capture.output, getOriginalRecordingMicrophone(audio)]));
+    if (!recorder || cameraEnded || camera.readyState !== 'live') { capture.stop(); return null; }
     recorder.addEventListener('start', () => {
+      started = true;
       if (cameraEnded && recorder?.state === 'recording') recorder.stop();
     }, { once: true });
     const cleanup = capture.stop;

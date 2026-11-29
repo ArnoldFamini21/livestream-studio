@@ -101,7 +101,7 @@ and cue results are saved under `E2E_ARTIFACT_DIR`.
 
 To qualify a fragmented MP4 with H.264 video and Opus audio, use
 `VITE_RECORDING_ENCODER=webcodecs-h264-opus` for the client build and soak.
-This profile copies camera frames before encoding, uses the device microphone
+This profile draws each fresh camera frame onto a recording canvas, uses the device microphone
 for camera recordings, and flushes both encoders after Stop. The program keeps
 the Studio audio mix. The setup checks hardware H.264 output with a synthetic
 frame before accepting live input.

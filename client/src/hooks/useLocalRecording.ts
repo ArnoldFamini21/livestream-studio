@@ -42,9 +42,9 @@ import {
   type ProgressiveUploadState,
   type ProgressiveUploadTrackCompletion,
 } from '../utils/progressiveRecordingUpload.ts';
-import { preparePacedCameraRecorder } from '../utils/pacedCameraRecording.ts';
+import { preparePacedCameraInput, preparePacedCameraRecorder } from '../utils/pacedCameraRecording.ts';
 import { reportClientError } from '../utils/clientErrorReporter.ts';
-import { prepareProgramHardwareRecorder, preparePrimaryRecordingRecorder, stopPrimaryRecording, usePacedCameraRecording, useProgramHardwareRecording, type PrimaryRecordingRecorder } from '../utils/primaryRecordingRecorder.ts';
+import { prepareProgramHardwareRecorder, preparePrimaryRecordingRecorder, stopPrimaryRecording, useFlushableOpusRecording, usePacedCameraRecording, useProgramHardwareRecording, type PrimaryRecordingRecorder } from '../utils/primaryRecordingRecorder.ts';
 
 /** Audio rate beside a camera or screen track in a local recording. */
 const LOCAL_RECORDING_AUDIO_BITS_PER_SECOND = 256_000;
@@ -411,12 +411,17 @@ export function useLocalRecording(roomName = 'Studio') {
     const bitsPerSecond = getBitsPerSecondForSource({ ...source, stream });
     let mimeType = '';
     const startOptions = startOptionsRef.current;
-    const streamingRecorder = startOptions?.useStreamingEncoder && source.kind === 'iso'
+    const streamCamera = startOptions?.useStreamingEncoder && source.kind === 'iso' && source.format !== 'wav';
+    const streamingRecorder = streamCamera && !useFlushableOpusRecording
       ? await preparePrimaryRecordingRecorder(stream, bitsPerSecond, LOCAL_RECORDING_AUDIO_BITS_PER_SECOND, true)
       : null;
-    const paced = usePacedCameraRecording && source.kind === 'iso' && source.format !== 'wav'
-      ? await preparePacedCameraRecorder(stream, bitsPerSecond, LOCAL_RECORDING_AUDIO_BITS_PER_SECOND)
-      : null;
+    let paced: { recorder: PrimaryRecordingRecorder; cleanup(): void } | null = null;
+    if (streamCamera && useFlushableOpusRecording) {
+      paced = await preparePacedCameraInput(stream, input =>
+        preparePrimaryRecordingRecorder(input, bitsPerSecond, LOCAL_RECORDING_AUDIO_BITS_PER_SECOND, true), 'streaming');
+    } else if (usePacedCameraRecording && source.kind === 'iso' && source.format !== 'wav') {
+      paced = await preparePacedCameraRecorder(stream, bitsPerSecond, LOCAL_RECORDING_AUDIO_BITS_PER_SECOND);
+    }
     const preparedRecorder = source.kind === 'program' && source.format !== 'wav' && useProgramHardwareRecording
       ? await prepareProgramHardwareRecorder(stream, bitsPerSecond, LOCAL_RECORDING_AUDIO_BITS_PER_SECOND)
       : paced?.recorder ?? streamingRecorder;
