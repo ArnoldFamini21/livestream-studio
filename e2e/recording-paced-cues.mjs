@@ -135,6 +135,9 @@ function installCueSource({ fps, frames, wide }) {
     recorder.addEventListener('studio-recording-camera-source', ({ detail }) => { row.cameraSource = detail.mode; });
     state.recorders.push(row);
     recorder.addEventListener('start', () => { row.started = true; }, { once: true });
+    recorder.addEventListener('stop', () => {
+      if (recorder.mixedAudioClockStats) row.mixedAudioClock = recorder.mixedAudioClockStats;
+    }, { once: true });
   }
   window.MediaRecorder = class extends NativeRecorder {
     constructor(stream, options) {
@@ -233,6 +236,7 @@ try {
       timeout: 20000, message: 'Expected the completed ' + kind + ' track in the local recording folder.',
     });
   }
+  report.recorders = await page.evaluate(() => window.__cueSource.recorders);
   const control = await exportRecording(page, 'control');
   const iso = await exportRecording(page, 'iso');
   const program = await exportRecording(page, 'program');
