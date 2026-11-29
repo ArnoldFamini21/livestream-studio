@@ -1,4 +1,5 @@
 const BATCH_BYTES = 4 * 1024 * 1024;
+const readNativeBlob = Blob.prototype.arrayBuffer;
 export type RecordingHashes = { size: number; digest: Uint8Array }[];
 
 /** Read each recorder Blob independently, including when several chunks share a
@@ -9,15 +10,22 @@ async function* recordingWindows(pieces: Blob[]) {
   let used = 0;
   for (const piece of pieces) {
     for (let offset = 0; offset < piece.size;) {
-      buffer ??= new Uint8Array(Math.min(BATCH_BYTES, remaining));
-      const size = Math.min(buffer.byteLength - used, piece.size - offset);
+      const windowSize = Math.min(BATCH_BYTES, remaining);
+      const size = Math.min(windowSize - used, piece.size - offset);
       const range = offset === 0 && size === piece.size ? piece : piece.slice(offset, offset + size);
-      const bytes = await range.arrayBuffer();
+      const read = range.arrayBuffer;
+      const bytes = await read.call(range);
       if (bytes.byteLength !== size) throw new Error('A recording source returned incomplete bytes.');
-      buffer.set(new Uint8Array(bytes), used);
+      if (!buffer && size === windowSize && read === readNativeBlob && bytes instanceof ArrayBuffer) {
+        // The native Blob read returned a fresh buffer for this entire window.
+        buffer = new Uint8Array(bytes);
+      } else {
+        buffer ??= new Uint8Array(windowSize);
+        buffer.set(new Uint8Array(bytes), used);
+      }
       used += size;
       offset += size;
-      if (used === buffer.byteLength) {
+      if (used === windowSize) {
         remaining -= used;
         yield buffer;
         buffer = undefined;
