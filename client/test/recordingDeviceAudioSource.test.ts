@@ -9,12 +9,32 @@ function fixture(t: TestContext) {
   let sourceError: Error | undefined;
   const track = {} as MediaStreamTrack;
   t.mock.method(performance, 'now', () => now);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   class Block {
     sampleRate = 48000;
     numberOfFrames = 480;
-    channels = 1;
+    numberOfChannels = 2;
+    readonly format = 's16-planar';
+    readonly timestamp: number;
+    readonly samples: Int16Array;
     closed = 0;
-    constructor(readonly timestamp: number, readonly pcm: number) {}
+    constructor(input: number | AudioDataInit, readonly pcm = 0.4) {
+      if (typeof input === 'number') {
+        this.timestamp = input;
+        this.samples = Int16Array.from({ length: 960 }, (_, i) => pcm === 0 ? 0 : i);
+      } else {
+        this.timestamp = input.timestamp;
+        this.numberOfFrames = input.numberOfFrames;
+        const bytes = input.data;
+        this.samples = ArrayBuffer.isView(bytes) ? new Int16Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 2)
+          : new Int16Array(bytes);
+      }
+    }
+    allocationSize({ frameOffset = 0, frameCount = this.numberOfFrames - frameOffset }: AudioDataCopyToOptions) { return frameCount * 2; }
+    copyTo(dest: Uint8Array, { planeIndex, frameOffset = 0, frameCount = this.numberOfFrames - frameOffset }: AudioDataCopyToOptions) {
+      const offset = (planeIndex * this.numberOfFrames + frameOffset) * 2;
+      dest.set(new Uint8Array(this.samples.buffer, this.samples.byteOffset + offset, frameCount * 2));
+    }
     close() { this.closed++; }
   }
   let controller!: ReadableStreamDefaultController<Block>;
@@ -76,7 +96,7 @@ test('device capture time survives queued arrivals, mute, a genuine source outag
   assert.deepEqual(submitted.map(s => s.ptsMs), [7.9, 18, 28, 38, 78, 88]);
   assert.equal(submitted[0].block, first);
   assert.equal(submitted[1].block, muted);
-  assert.equal(submitted[1].block.pcm, 0);
+  assert.ok(submitted[1].block.samples.every(value => value === 0));
   assert.ok([paused, bufferedWhilePaused, ...submitted.map(s => s.block)].every(block => block.closed === 1));
   assert.equal(cancelled(), 1);
   assert.equal(stream.locked, false);
@@ -95,19 +115,50 @@ for (const [description, raw, arrives] of [
   assert.deepEqual(submitted.map(s => s.ptsMs), raw.map(stamp => arrives[0] - 1000 + stamp - raw[0]));
 });
 
-test('an initial block spanning Start keeps its PCM and cannot place audio before the shared cut', async t => {
+test('retains the exact stereo PCM suffix at Start without shifting later microphone samples', async t => {
   const { mic, send, submitted } = fixture(t);
   mic.start(Promise.resolve());
-  for (const raw of [998, 1008, 1018, 1028]) await send(raw, raw + 4);
+  const first = await send(998, 1002);
+  for (const raw of [1008, 1018, 1028]) await send(raw, raw + 4);
   await mic.stop();
   assert.equal(mic.stats().anchor, 'capture');
-  assert.deepEqual(submitted.map(s => s.ptsMs), [0, 10, 20, 30]);
-  assert.equal(submitted.reduce((frames, s) => frames + s.block.numberOfFrames, 0), 1920);
+  assert.equal(mic.stats().preStartFrames, 96);
+  assert.deepEqual(submitted.map(s => s.ptsMs), [0, 8, 18, 28]);
+  assert.equal(submitted.reduce((frames, s) => frames + s.block.numberOfFrames, 0), 1824);
+  const kept = submitted[0].block;
+  assert.equal(first.closed, 1);
+  assert.equal(kept.closed, 1);
+  assert.deepEqual(kept.samples, Int16Array.from([...first.samples.slice(96, 480), ...first.samples.slice(576)]));
+});
+
+test('unverified input overlapping Start retains its whole block anchored at first arrival', async t => {
+  const { mic, send, submitted } = fixture(t);
+  mic.start(Promise.resolve());
+  const block = await send(998, 1024);
+  await mic.stop();
+  assert.equal(mic.stats().preStartFrames, 0);
+  assert.equal(mic.stats().anchor, 'arrival');
+  assert.deepEqual(submitted, [{ ptsMs: 24, block }]);
+});
+
+test('a block straddling Resume retains its first real in-take sample at its fractional frame time', async t => {
+  const { mic, send, submitted } = fixture(t);
+  mic.start(Promise.resolve());
+  for (const raw of [1004, 1014, 1024, 1034]) await send(raw, raw + 1);
+  mic.pause(1044);
+  mic.resume(2044.01);
+  const crossing = await send(2044, 2045);
+  await send(2054, 2055);
+  await mic.stop();
+  assert.equal(submitted[4].block.numberOfFrames, 479);
+  assert.equal(submitted[4].block.samples[0], crossing.samples[1]);
+  assert.equal(submitted[4].ptsMs, 44.01);
+  assert.equal(submitted[5].ptsMs, 53.99);
+  assert.equal(mic.stats().preStartFrames, 0);
 });
 
 test('a sparse microphone releases the startup probe by its deadline while still recording', async t => {
   const { mic, send, submitted } = fixture(t);
-  t.mock.timers.enable({ apis: ['setTimeout'] });
   mic.start(Promise.resolve());
   const first = await send(1002, 1014);
   assert.deepEqual(submitted, []);

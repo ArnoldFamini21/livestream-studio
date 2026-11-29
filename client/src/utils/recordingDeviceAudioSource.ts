@@ -1,4 +1,5 @@
 import type { AudioEncodingConfig, AudioSample } from 'mediabunny';
+import { copyRecordingAudioSuffix, preStartFrameCount } from './recordingAudioCut.ts';
 
 type Library = Pick<typeof import('mediabunny'), 'AudioSample' | 'AudioSampleSource'>;
 type AudioProcessor = new (options: { track: MediaStreamTrack; maxBufferSize: number }) => { readable: ReadableStream<AudioData> };
@@ -51,6 +52,7 @@ export function createRecordingDeviceAudioSource(track: MediaStreamTrack, config
   let offsetMs = 0;
   let firstCaptureMs: number | null = null;
   let firstArrivalMs: number | null = null;
+  let preStartFrames = 0;
 
   async function read(input: ReadableStreamDefaultReader<AudioData>, ready: Promise<void>) {
     const probe: Input[] = [];
@@ -58,18 +60,23 @@ export function createRecordingDeviceAudioSource(track: MediaStreamTrack, config
     let deadline: Promise<'deadline'> | undefined;
     let pending: Promise<ReadableStreamReadResult<AudioData>> | undefined;
 
-    async function add({ block, rawMs, durationMs, activeFromMs, pausedMs }: Input) {
+    async function add({ block, rawMs, activeFromMs, pausedMs }: Input) {
+      let pcm = block;
       let sample: AudioSample | undefined;
       try {
-        // A native queue can still deliver a wholly paused block after Resume.
-        if (anchor === 'capture' && rawMs + durationMs <= activeFromMs) return;
-        const stampMs = Math.max(activeFromMs, rawMs + offsetMs) - startedAt - pausedMs;
+        const firstFrame = anchor === 'capture' && rawMs < activeFromMs ? preStartFrameCount(block, activeFromMs) : 0;
+        if (activeFromMs === startedAt) preStartFrames += firstFrame;
+        if (firstFrame === block.numberOfFrames) return;
+        const retainedMs = rawMs + firstFrame * 1000 / block.sampleRate;
+        const stampMs = Math.max(activeFromMs, retainedMs + offsetMs) - startedAt - pausedMs;
         await ready;
-        sample = new library.AudioSample(block);
+        if (firstFrame) pcm = copyRecordingAudioSuffix(block, firstFrame);
+        sample = new library.AudioSample(pcm);
         sample.setTimestamp(Math.max(0, stampMs) / 1000);
         await source.add(sample);
       } finally {
-        if (sample) sample.close(); else block.close();
+        if (sample) sample.close(); else pcm.close();
+        if (pcm !== block) block.close();
       }
     }
 
@@ -81,7 +88,7 @@ export function createRecordingDeviceAudioSource(track: MediaStreamTrack, config
       const first = probe[0];
       firstCaptureMs = first.rawMs;
       firstArrivalMs = first.arrivedMs;
-      offsetMs = (anchor === 'capture' ? Math.max(first.activeFromMs, first.rawMs) : first.arrivedMs) - first.rawMs;
+      offsetMs = anchor === 'capture' ? 0 : first.arrivedMs - first.rawMs;
       while (probe.length) await add(probe.shift()!);
     }
 
@@ -113,7 +120,7 @@ export function createRecordingDeviceAudioSource(track: MediaStreamTrack, config
 
   return {
     source, startedAt, errorPromise,
-    stats: () => ({ anchor, startedAtMs: startedAt, firstCaptureMs, firstArrivalMs }),
+    stats: () => ({ anchor, startedAtMs: startedAt, firstCaptureMs, firstArrivalMs, preStartFrames }),
     start(ready: Promise<void>) { reading = read(reader, ready).catch(reject); },
     pause(atMs: number) { pausedAt ??= atMs; },
     resume(atMs: number) {
