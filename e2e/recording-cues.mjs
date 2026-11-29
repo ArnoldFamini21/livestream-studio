@@ -75,7 +75,7 @@ async function readPulseOutput(file) {
   return readPulseCues(stderr, end);
 }
 
-export async function analyzeRecordingCues(file, expectedCount, lumaThreshold = 150) {
+export async function readRecordingCues(file, lumaThreshold = 150) {
   if (!Number.isFinite(lumaThreshold) || lumaThreshold < 0 || lumaThreshold > 255) {
     throw new Error('The luma threshold must be between 0 and 255.');
   }
@@ -86,6 +86,11 @@ export async function analyzeRecordingCues(file, expectedCount, lumaThreshold = 
   ], { maxBuffer: 12 * 1024 * 1024 });
   const flashes = readFlashCues(stdout, lumaThreshold);
   const pulses = await readPulseOutput(file);
+  return { flashes, pulses };
+}
+
+export async function analyzeRecordingCues(file, expectedCount, lumaThreshold = 150) {
+  const { flashes, pulses } = await readRecordingCues(file, lumaThreshold);
   return inspectCueAgreement(flashes, pulses, expectedCount);
 }
 

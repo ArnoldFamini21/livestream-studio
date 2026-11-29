@@ -60,7 +60,7 @@ import { SfuSocketSession } from '../utils/sfuSocket.ts';
 import { getSfuSessionParticipantId, mergeSfuMediaWithMeshFallback, shouldUseSeparateScreenShare, type SfuTransportStatus } from '../utils/sfuRuntime.ts';
 import { useVirtualBackground, type VirtualBackgroundConfig } from '../hooks/useVirtualBackground.ts';
 import { PROGRAM_AUDIO_BITS_PER_SECOND, PROGRAM_VIDEO_BITS_PER_SECOND, useRecording, type RecordingStreamInput } from '../hooks/useRecording.ts';
-import { prepareProgramHardwareRecorder, preparePrimaryRecordingRecorder, useProgramHardwareRecording, useStreamingPrimaryRecording } from '../utils/primaryRecordingRecorder.ts';
+import { prepareProgramHardwareRecorder, preparePrimaryRecordingRecorder, usePacedCameraRecording, useProgramHardwareRecording, useStreamingPrimaryRecording } from '../utils/primaryRecordingRecorder.ts';
 import { useScreenShare } from '../hooks/useScreenShare.ts';
 import { useLocalRecording, type LocalRecordingSource } from '../hooks/useLocalRecording.ts';
 import { useRecordingWorkflow } from '../hooks/useRecordingWorkflow.ts';
@@ -1419,7 +1419,7 @@ export function StudioRoom() {
     updateAudioProcessing,
     updateVideoQuality,
     onAudioOutputDeviceChange,
-  } = useMediaDevices(cameraOnly);
+  } = useMediaDevices(cameraOnly, usePacedCameraRecording ? broadcastAudioBus.getContext : undefined);
 
   // Virtual webcam background (Zoom-style). Off by default; persists across sessions.
   const [vbConfig, setVbConfig] = useState<VirtualBackgroundConfig>(() => {
@@ -1730,7 +1730,6 @@ export function StudioRoom() {
   const canUseOperatorControls = canUseAdmittedOperatorControls(myParticipant);
   const canControlRecording = canControlStudioRecording(myParticipant);
   const [privateRecoveryReady, setPrivateRecoveryReady] = useState(false);
-  const [privateRecoverySelected, setPrivateRecoverySelected] = useState(false);
   const [guestRecoveryAvailable, setGuestRecoveryAvailable] = useState(false);
   const recoveryRoomName = useRef('Studio');
   recoveryRoomName.current = room?.name || 'Studio';
@@ -1740,7 +1739,6 @@ export function StudioRoom() {
   const maySetPrivateRecovery = myParticipant?.role === 'host' && Boolean(roomHostToken);
   useEffect(() => {
     setPrivateRecoveryReady(false);
-    setPrivateRecoverySelected(false);
     if (!maySetPrivateRecovery) return;
     const request = new AbortController();
     void privateRecoveryAvailable(request.signal).then(ready => {
@@ -1771,6 +1769,7 @@ export function StudioRoom() {
     participants,
     cloudAvailable: mediaServerHealth.status !== 'unavailable' && mediaServerHealth.recordingStorage?.ready === true,
     reviewOpen: showRecordingPanel,
+    savingTakeId: programRecordingFinalizing || participantRecordingFinalizing ? sessionRecordingSessionId : null,
     keepAwake: isRecording || isLive || testStreamOnAir || isLocalRecording || isParticipantLocalRecording || myParticipant?.status === 'on-stage',
     getLocalTracks: getParticipantTransferTracks,
     localTracksVersion: participantTransferVersion,
@@ -2118,7 +2117,7 @@ export function StudioRoom() {
   const { compositeStreamRef, compositeCanvasRef, waitForProgramFrames } = useCompositor({
     ...composition,
     containerRef: stageRef,
-    isActive: programRecordingPreparing || shouldRunCompositor({ live: isLive || testStreamOnAir, mixRecording: isRecording, localRecording: isLocalRecording, programReturn: programReturnDemand.video }),
+    isActive: programRecordingPreparing || shouldRunCompositor({ live: isLive || testStreamOnAir, mixRecording: isRecording && !programRecordingFinalizing, localRecording: isLocalRecording && !localRecordingFinalizing, programReturn: programReturnDemand.video }),
     orientation: broadcastOrientation,
   });
 
@@ -4192,8 +4191,9 @@ export function StudioRoom() {
           return;
         }
         const startedAt = new Date().toISOString();
-        const privateRecovery = maySetPrivateRecovery && privateRecoveryReady && privateRecoverySelected;
-        if (privateRecovery) setPrivateRecoverySelected(false);
+        const privateRecovery = maySetPrivateRecovery && privateRecoveryReady
+          && recordingWorkflowRef.current.destination.preferences.offerGuestBackup
+          && Array.from(participants.values()).some(participant => participant.role === 'guest' && participant.status === 'on-stage');
         const localCaptureCount = myParticipant.status === 'on-stage' && (myParticipant.audioEnabled || myParticipant.videoEnabled) ? 1 : 0;
         const remoteCaptureCount = Array.from(participants.values()).filter((participant) => (
           participant.status === 'on-stage' && (participant.audioEnabled || participant.videoEnabled)
@@ -5315,6 +5315,9 @@ export function StudioRoom() {
       expiresAt,
     };
   }, [inviteUrl, send]);
+
+  const scheduledStudioAccess = roomId && room?.scheduledFor && hostSession?.hostToken && myParticipant?.role === 'host'
+    ? { id: roomId, hostToken: hostSession.hostToken, scheduledFor: room.scheduledFor } : undefined;
 
   // Stream destinations
   useEffect(() => {
@@ -7133,10 +7136,10 @@ export function StudioRoom() {
   ].join('|');
   const showCompositorDebug = import.meta.env.DEV && isLive;
   const recordingStatus = getStudioRecordingStatus({
-    mixRecording: isRecording,
+    mixRecording: isRecording && !programRecordingFinalizing,
     mixPaused: isRecordingPaused,
     mixFormattedTime: formattedTime,
-    localRecording: isLocalRecording,
+    localRecording: isLocalRecording && !localRecordingFinalizing,
     localPaused: isLocalRecordingPaused,
     localFormattedTime: localRecFormattedTime,
     sessionStartedAt: sessionRecordingStartedAt,
@@ -8409,6 +8412,7 @@ export function StudioRoom() {
           <PanelErrorBoundary label="Stream destinations">
           <Suspense fallback={<LazyPanelFallback />}>
             <StreamDestinationsPanel
+              scheduledStudio={scheduledStudioAccess}
               destinations={destinations}
               onAdd={onAddDestination}
               onUpdate={onUpdateDestination}
@@ -8626,6 +8630,7 @@ export function StudioRoom() {
             onReactChat={onReactChat}
             onToggleChatStar={onToggleChatStar}
             onToggleChatPin={onToggleChatPin}
+            scheduledStudio={scheduledStudioAccess}
             externalChatStatuses={externalChatStatuses}
             onConnectExternalChat={onConnectExternalChat}
             onDisconnectExternalChat={onDisconnectExternalChat}
@@ -8756,6 +8761,8 @@ export function StudioRoom() {
           <PanelErrorBoundary label="Recording">
           <Suspense fallback={<LazyPanelFallback />}>
             <RecordingPanel
+              reviewRoomId={roomId}
+              getReviewToken={requestLiveStreamToken}
               isRecording={isLocalRecording}
               isRecordingPaused={isLocalRecordingPaused}
               formattedTime={localRecFormattedTime}
@@ -8787,13 +8794,14 @@ export function StudioRoom() {
               onClose={() => setShowRecordingPanel(false)}
               destinationPanel={(
                 <RecordingDestinationPanel
+                  roomId={roomId || undefined}
                   status={recordingWorkflow.destination.status}
                   folderName={recordingWorkflow.destination.folderName}
                   error={recordingWorkflow.destination.error}
                   persisted={recordingWorkflow.destination.persistence?.persisted ?? null}
                   preferences={recordingWorkflow.destination.preferences}
                   cloudAvailable={recordingWorkflow.cloudAvailable}
-                  privateRecovery={privateRecoveryReady && maySetPrivateRecovery ? { selected: privateRecoverySelected, setSelected: setPrivateRecoverySelected } : undefined}
+                  privateRecoveryAvailable={privateRecoveryReady && maySetPrivateRecovery}
                   transfers={recordingWorkflow.transfers}
                   checklists={recordingWorkflow.takeChecklists}
                   checklistError={recordingWorkflow.destination.takeHistoryError}

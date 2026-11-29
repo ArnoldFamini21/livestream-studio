@@ -22,7 +22,7 @@ export async function eventually(check, { timeout = 30_000, interval = 100, mess
 }
 
 /** Run the built application with no production accounts, credentials, or external services. */
-export async function startHarness({ artifactDir = process.env.E2E_ARTIFACT_DIR || path.join(repoRoot, 'output/e2e'), apiPort = Number(process.env.E2E_API_PORT || 3001), port = Number(process.env.E2E_PORT || 5199), reuseServer = process.env.E2E_REUSE_SERVER === '1', distDir = path.join(repoRoot, 'client/dist'), loopbackMediaPort, liveTokenSecret } = {}) {
+export async function startHarness({ artifactDir = process.env.E2E_ARTIFACT_DIR || path.join(repoRoot, 'output/e2e'), apiPort = Number(process.env.E2E_API_PORT || 3001), port = Number(process.env.E2E_PORT || 5199), reuseServer = process.env.E2E_REUSE_SERVER === '1', distDir = process.env.E2E_DIST_DIR || path.join(repoRoot, 'client/dist'), loopbackMediaPort, liveTokenSecret, shareBrowserProcess = false } = {}) {
   assert.ok(!reuseServer || !process.env.CI, 'CI must start isolated application servers');
   artifactDir = path.resolve(artifactDir);
   await mkdir(artifactDir, { recursive: true });
@@ -65,7 +65,9 @@ export async function startHarness({ artifactDir = process.env.E2E_ARTIFACT_DIR 
     } catch { response.writeHead(500).end('Test static server failed'); }
   });
   const close = async () => {
-    await Promise.allSettled(contexts.map(context => context.close()));
+    // Close guests first when the persistent host owns the browser process.
+    await Promise.allSettled(contexts.slice(1).map(context => context.close()));
+    await contexts[0]?.close().catch(() => {});
     if (!reuseServer) await new Promise(resolve => staticServer.close(resolve));
     if (server && !serverError && server.exitCode === null && server.signalCode === null) {
       const exited = new Promise(resolve => server.once('exit', resolve));
@@ -93,9 +95,13 @@ export async function startHarness({ artifactDir = process.env.E2E_ARTIFACT_DIR 
       const profile = path.join(scratch, `profile-${name}`);
       const downloadsPath = path.join(artifactDir, 'downloads');
       await mkdir(downloadsPath, { recursive: true });
-      const context = await chromium.launchPersistentContext(profile, {
+      const contextOptions = { viewport, permissions: ['camera', 'microphone'], acceptDownloads: true };
+      const existingBrowser = shareBrowserProcess && contexts[0]?.browser();
+      if (existingBrowser && extraArgs.length) throw new Error('Per-guest launch flags require a separate browser process.');
+      const context = existingBrowser ? await existingBrowser.newContext(contextOptions) : await chromium.launchPersistentContext(profile, {
+        ...contextOptions,
         executablePath: process.env.E2E_CHROMIUM_PATH || (process.platform === 'darwin' ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' : undefined),
-        headless: process.env.E2E_HEADED !== '1', viewport, permissions: ['camera', 'microphone'], acceptDownloads: true, downloadsPath,
+        headless: process.env.E2E_HEADED !== '1', downloadsPath,
         args: ['--use-fake-device-for-media-stream=fps=30', '--use-fake-ui-for-media-stream', '--autoplay-policy=no-user-gesture-required', '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows', `--disk-cache-dir=${path.join(scratch, `cache-${name}`)}`, ...extraArgs],
       });
       contexts.push(context);
@@ -136,12 +142,12 @@ export async function createStudio(context, { url = 'http://localhost:5199', nam
   return { page, studioId: room.id, room };
 }
 
-export async function joinStudio(context, { url = 'http://localhost:5199', studioId, name = 'Test Guest', token } = {}) {
+export async function joinStudio(context, { url = 'http://localhost:5199', studioId, name = 'Test Guest', token, prejoinTimeout } = {}) {
   const page = await context.newPage();
   const joinUrl = new URL(`/join/${studioId}`, url);
   if (token) joinUrl.hash = `guestInvite=${encodeURIComponent(token)}`;
   await page.goto(joinUrl.href);
-  await page.locator('#join-name').fill(name);
+  await page.locator('#join-name').fill(name, { timeout: prejoinTimeout });
   await page.getByRole('button', { name: 'Join Studio', exact: true }).click();
   await page.getByRole('button', { name: 'Leave studio', exact: true }).waitFor();
   return page;

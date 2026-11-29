@@ -163,6 +163,8 @@ describe('render output folder', () => {
     await writer.write({ type: 'write', data: new Uint8Array([9]), position: 1 });
     await writer.close();
     assert.deepEqual(await output.complete(), { savedTo: 'X9 Pro/Arnold Studio/Exports/take_cleaned.mp4' });
+    const reviewFile = await output.getFile!();
+    assert.deepEqual([...new Uint8Array(await reviewFile.arrayBuffer())], [1, 9, 3, 4]);
     const exports = root.directories.get('Arnold Studio')!.directories.get('Exports')!;
     assert.deepEqual([...exports.files.get('take_cleaned.mp4')!.data], [1, 9, 3, 4]);
 

@@ -101,7 +101,7 @@ export function useRecording(roomName = 'Studio') {
 
   const getElapsedSeconds = useCallback(() => {
     if (!startTimeRef.current) return 0;
-    const endTime = pausedAtRef.current || Date.now();
+    const endTime = pausedAtRef.current ?? timelineNow();
     return Math.max(0, Math.floor((endTime - startTimeRef.current - accumulatedPausedMsRef.current) / 1000));
   }, []);
 
@@ -204,6 +204,7 @@ export function useRecording(roomName = 'Studio') {
           cleanupTrack(track);
           continue;
         }
+        if (tracksRef.current.size === 1) startTimeRef.current = startedAtMs;
         options?.onCaptureStarted?.(id, startedAtMs);
       }
 
@@ -211,7 +212,7 @@ export function useRecording(roomName = 'Studio') {
         return false;
       }
 
-      startTimeRef.current = Date.now();
+
       pausedAtRef.current = null;
       accumulatedPausedMsRef.current = 0;
       timerRef.current = setInterval(() => {
@@ -252,7 +253,7 @@ export function useRecording(roomName = 'Studio') {
     }
 
     if (!pausedAny) return;
-    pausedAtRef.current = Date.now();
+    pausedAtRef.current = timelineNow();
     setRecordingTime(getElapsedSeconds());
     setIsPaused(true);
   }, [getElapsedSeconds, isPaused, isRecording]);
@@ -274,7 +275,7 @@ export function useRecording(roomName = 'Studio') {
     if (!resumedAny) return;
     const pausedAt = pausedAtRef.current;
     if (pausedAt !== null) {
-      accumulatedPausedMsRef.current += Date.now() - pausedAt;
+      accumulatedPausedMsRef.current += timelineNow() - pausedAt;
     }
     pausedAtRef.current = null;
     setRecordingTime(getElapsedSeconds());

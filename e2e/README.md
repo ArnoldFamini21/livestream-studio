@@ -56,15 +56,35 @@ smoke run and reports `qualification: false`. The host picker returns a native
 OPFS directory, so capture, folder writing and peer transfer use the production
 paths. Passive hashes of original chunks are compared byte-for-byte with host
 files. The soak selects the real 720p camera preset and retains the production
-1080p program canvas; actual track dimensions and rates are included in evidence. Analysis checks encoded timestamps, gaps up to one second and net A/V duration
-drift below 40 ms; fixed initial offsets are reported separately. This does not
-prove lip-sync with real hardware. See `e2e/recording-soak.mjs` for output and
-parallel-build settings.
+1080p program canvas. Each file must cover the requested duration with monotonic
+packet timestamps and gaps of at most one second. The absolute A/V start offset,
+end offset, and change over the take must each be below 40 ms. The evidence
+includes the encoded dimensions and timing of each track. Decoded cues measure
+content sync separately.
+
+By default each seat runs in its own Chromium process with a separate profile.
+Set `SOAK_SHARED_BROWSER=1` to use three isolated contexts in one browser when
+comparing contention on a single machine. The report records this setting.
+For the paced H.264 build, select `paced-h264` in the CI recording encoder list
+or set `VITE_RECORDING_ENCODER=paced-h264` for both the local build and the run.
+
+For decoded content sync, build the local client with `VITE_RECORDING_ENCODER=paced-h264`
+and run `node e2e/recording-paced-cues.mjs` on a Chromium machine with H.264/AAC
+recording support. The fixture joins a normal host room and sends a 720p camera
+and a 48 kHz microphone three flashes and pulses with matching source timestamps.
+It decodes both the completed isolated camera and the 1080p program recording from browser storage. The largest
+absolute offset and the change in offset must each stay below 40 ms.
+`CUE_CHECK_CONTROLS=1` adds cues during toolbar mute and pause, then checks
+that the audio drops out during mute and both tracks omit the paused cue.
+The original source times, straight-through control, both saved recordings
+and cue results are saved under `E2E_ARTIFACT_DIR`.
 
 The soak reports browser long tasks, full-canvas paint cadence, draw call time,
 chunk dispatch gaps, and pending writes and hashes. Each seat also samples the
 active ISO camera’s matching WebRTC `media-source` frame counter once per second
-with a limit of 1,300 samples. Compare deltas only within one peer and source id.
+with a limit of 1,300 samples. In paced mode the report distinguishes the camera
+input track from the recorded canvas and identifies the capture path. Compare
+deltas only within one peer and source id.
 Missing samples, peer changes and counter resets are visible in the evidence.
 
 Browser event, sample request and write times share a page clock. Add the page’s

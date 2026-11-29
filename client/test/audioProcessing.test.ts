@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
+import { createWebAudioProgramGraph } from '../src/audio/webAudioGraph.ts';
 import {
   createAudioTrackConstraints,
   normalizeAudioProcessingPreferences,
@@ -12,6 +13,7 @@ import {
 } from '../src/audio/soundDevicePolicy.ts';
 import {
   getVoiceEnhancementProfile,
+  getOriginalRecordingMicrophone,
   createEnhancedAudioStream,
   getVoiceGateState,
   STUDIO_VOICE_ENHANCEMENT_PROFILE,
@@ -196,6 +198,7 @@ describe('AI noise removal and music mode constraints', () => {
 
 class FakeNode {
   connections = new Set<FakeNode>();
+  context?: FakeAudioContext;
   type = '';
   frequency = { value: 0 };
   Q = { value: 0 };
@@ -205,6 +208,7 @@ class FakeNode {
 
 class FakeTrack {
   enabled = true;
+  get readyState() { return this.stopped ? 'ended' : 'live'; }
   stopped = false;
   applied: MediaTrackConstraints[] = [];
   constructor(readonly kind: 'audio' | 'video') {}
@@ -229,7 +233,7 @@ class FakeAudioContext {
   nodes: FakeNode[] = [];
   source: FakeNode | null = null;
   constructor() { fakeContexts.push(this); }
-  private node<T extends FakeNode>(node: T) { this.nodes.push(node); return node; }
+  private node<T extends FakeNode>(node: T) { node.context = this; this.nodes.push(node); return node; }
   createMediaStreamSource() { this.source = this.node(new FakeNode()); return this.source; }
   createAnalyser() {
     return Object.assign(this.node(new FakeNode()), {
@@ -269,6 +273,48 @@ describe('processed microphone with AI noise removal', () => {
   };
   const prefs = normalizeAudioProcessingPreferences({ aiNoiseRemoval: true });
   const input = () => new FakeMediaStream([new FakeTrack('audio'), new FakeTrack('video')]) as unknown as MediaStream;
+
+  it('keeps the enhanced signal on the studio clock and releases only the outgoing mix connection', () => {
+    install();
+    try {
+      const context = new FakeAudioContext();
+      const shared = context as unknown as AudioContext;
+      const voice = createEnhancedAudioStream(input(), { ...prefs, aiNoiseRemoval: false }, { getContext: () => shared });
+      const source = context.source;
+      const graph = createWebAudioProgramGraph(shared, new FakeNode() as unknown as AudioNode);
+      const handle = graph.connectTrack(voice.stream.getAudioTracks()[0], 0.6);
+      assert.equal(context.source, source, 'the live mix must not recapture the voice track');
+      const enhanced = handle.source as unknown as FakeNode;
+      assert.equal(enhanced.connections.size, 2, 'peer and program hear the same voice filters');
+      graph.disconnect(handle);
+      assert.equal(enhanced.connections.size, 1, 'removing a participant from the mix preserves the call');
+      voice.cleanup();
+      assert.equal(context.state, 'running', 'switching microphones must not close the studio clock');
+    } finally {
+      restore();
+    }
+  });
+
+  it('records the matching live microphone and respects mute mismatches and graph cleanup', () => {
+    install();
+    try {
+      const device = input();
+      const raw = device.getAudioTracks()[0];
+      const voice = createEnhancedAudioStream(device, { ...prefs, aiNoiseRemoval: false });
+      const published = voice.stream.getAudioTracks()[0];
+      assert.notEqual(published, raw);
+      assert.equal(getOriginalRecordingMicrophone(published), raw);
+      published.enabled = false;
+      assert.equal(getOriginalRecordingMicrophone(published), published);
+      raw.enabled = false;
+      assert.equal(getOriginalRecordingMicrophone(published).enabled, false);
+      voice.cleanup();
+      assert.equal(getOriginalRecordingMicrophone(published), published);
+      assert.equal(raw.readyState, 'live');
+    } finally {
+      restore();
+    }
+  });
 
   it('splices RNNoise between the mic and the filters once it is running', async () => {
     install();

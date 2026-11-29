@@ -34,7 +34,7 @@ test('watch-page engagement reaches the studio and follows host moderation', { t
     const hello = 'Hello <b>everyone</b>';
     const stage = host.getByRole('region', { name: 'Broadcast canvas' });
 
-    await openStudioTool(host, /^Chat/);
+    await host.getByRole('button', { name: /^Open chat/ }).click();
     await host.getByLabel('Chat channel').selectOption('public');
     const studioMessage = (text) => host.locator('.chat-message-item', { hasText: text });
     const watchMessage = (page, text) => page.getByRole('log', { name: 'Chat messages' }).getByRole('article').filter({ hasText: text });

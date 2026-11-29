@@ -1,7 +1,8 @@
 import type { ProgramAudioGraph } from './programAudioMixer.ts';
+import { getEnhancedMixNode } from '../utils/audioEnhancement.ts';
 
 export interface WebAudioInputHandle {
-  source: MediaStreamAudioSourceNode;
+  source: AudioNode;
   gain: GainNode;
 }
 
@@ -14,7 +15,7 @@ export function createWebAudioProgramGraph(
 ): ProgramAudioGraph<MediaStreamTrack, WebAudioInputHandle> {
   return {
     connectTrack(track, gainValue) {
-      const source = context.createMediaStreamSource(new MediaStream([track]));
+      const source = getEnhancedMixNode(track, context) ?? context.createMediaStreamSource(new MediaStream([track]));
       const gain = context.createGain();
       gain.gain.value = gainValue;
       source.connect(gain);
@@ -26,7 +27,7 @@ export function createWebAudioProgramGraph(
     },
     disconnect(handle) {
       try {
-        handle.source.disconnect();
+        handle.source.disconnect(handle.gain);
       } finally {
         handle.gain.disconnect();
       }

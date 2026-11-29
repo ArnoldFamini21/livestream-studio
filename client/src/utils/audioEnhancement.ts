@@ -39,6 +39,21 @@ export interface EnhancedAudioStream {
   cleanup: (options?: { stopSource?: boolean }) => void;
 }
 
+const enhancedMicrophones = new WeakMap<MediaStreamTrack, { input: MediaStreamTrack; output: AudioNode }>();
+
+/** Local ISO recordings can use the live microphone before the voice graph
+ * introduces playout latency. The device controls mute and release both tracks. */
+export function getOriginalRecordingMicrophone(track: MediaStreamTrack): MediaStreamTrack {
+  const input = enhancedMicrophones.get(track)?.input;
+  return input?.readyState === 'live' && input.enabled === track.enabled && !track.muted ? input : track;
+}
+
+/** Reuse the enhanced signal directly when the studio owns both graphs. */
+export function getEnhancedMixNode(track: MediaStreamTrack, context: AudioContext): AudioNode | null {
+  const voice = enhancedMicrophones.get(track);
+  return voice?.output.context === context ? voice.output : null;
+}
+
 export const STANDARD_VOICE_ENHANCEMENT_PROFILE: VoiceEnhancementProfile = {
   minFloor: 0.006,
   maxFloor: 0.08,
@@ -130,6 +145,8 @@ export function getVoiceGateState(
 
 
 export interface EnhancedAudioStreamOptions {
+  /** A studio mix supplies its context, which outlives microphone switches. */
+  getContext?: () => AudioContext;
   /** Builds the RNNoise node; injectable for tests. */
   createDenoiser?: (context: AudioContext) => Promise<AudioNode>;
   /** Frees a node createDenoiser made. */
@@ -163,18 +180,21 @@ export function createEnhancedAudioStream(
 
   // What a failure half-way must not leave behind.
   let startedContext: AudioContext | null = null;
+  let disconnectSource: (() => void) | undefined;
   let forgetStartedContext: (() => void) | null = null;
   let startedGateTimer: number | null = null;
 
   try {
     const profile = getVoiceEnhancementProfile(preferences);
-    const audioContext = createVoiceAudioContext(AudioContextConstructor);
+    const shared = options.getContext?.();
+    const audioContext = shared ?? createVoiceAudioContext(AudioContextConstructor);
     // The voice context only feeds the broadcast and the guests; it never plays to the speakers.
     // It stays on the default sound device unless the studio had to switch its sound output off.
-    startedContext = audioContext;
-    const forgetAudioContext = registerProcessingAudioContext(audioContext);
+    startedContext = shared ? null : audioContext;
+    const forgetAudioContext = shared ? () => {} : registerProcessingAudioContext(audioContext);
     forgetStartedContext = forgetAudioContext;
     const source = audioContext.createMediaStreamSource(new MediaStream([sourceTrack]));
+    disconnectSource = () => source.disconnect();
     const analyser = audioContext.createAnalyser();
     analyser.fftSize = 512;
     analyser.smoothingTimeConstant = 0.35;
@@ -230,8 +250,9 @@ export function createEnhancedAudioStream(
     const outputTrack = destination.stream.getAudioTracks()[0] || null;
     if (!outputTrack) {
       window.clearInterval(gateTimer);
+      source.disconnect();
       forgetAudioContext();
-      void audioContext.close();
+      if (!shared) void audioContext.close();
       return passthrough();
     }
 
@@ -264,6 +285,7 @@ export function createEnhancedAudioStream(
       });
 
     outputTrack.enabled = sourceTrack.enabled;
+    enhancedMicrophones.set(outputTrack, { input: sourceTrack, output: compressor });
     const stream = new MediaStream();
     stream.addTrack(outputTrack);
     for (const videoTrack of inputStream.getVideoTracks()) stream.addTrack(videoTrack);
@@ -275,6 +297,7 @@ export function createEnhancedAudioStream(
       enhanced: true,
       aiNoiseRemoval,
       cleanup: ({ stopSource = false } = {}) => {
+        enhancedMicrophones.delete(outputTrack);
         closed = true;
         window.clearInterval(gateTimer);
         try { source.disconnect(); } catch { /* already disconnected */ }
@@ -288,12 +311,13 @@ export function createEnhancedAudioStream(
         outputTrack.stop();
         if (stopSource) sourceTrack.stop();
         forgetAudioContext();
-        if (audioContext.state !== 'closed') {
+        if (!shared && audioContext.state !== 'closed') {
           void audioContext.close();
         }
       },
     };
   } catch {
+    try { disconnectSource?.(); } catch { /* already disconnected */ }
     // Building the voice chain failed half-way: fall back to the plain microphone and leave
     // nothing behind (no timer, no open context, no entry in the sound device policy).
     try {

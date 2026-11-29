@@ -59,6 +59,8 @@ test('a guest can reopen and verify saved tracks after the studio is gone', { ti
     await reopened.goto(`${fixture.url}/finish-upload`);
     await reopened.getByRole('heading', { name: 'Offline recovery rehearsal' }).waitFor();
     await reopened.getByText('Interrupted tracks are still available for local recovery.').waitFor();
+    await reopened.getByText(/Your host can download this private backup until/).waitFor();
+    assert.deepEqual(sent, [], 'Opening the recovery screen does not upload guest media');
     await reopened.getByRole('button', { name: 'Finish upload', exact: true }).click();
     await reopened.getByText('1 track verified.').waitFor();
     assert.deepEqual(sent, ['def']);

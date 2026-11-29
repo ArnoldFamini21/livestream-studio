@@ -5,6 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 import JSZip from 'jszip';
 import { createStudio, startHarness } from './harness.mjs';
+import { reviewFinishedEdit } from './edit-review-workflow.mjs';
 
 const sessionId = 'test-editor-take';
 const fileId = sessionId + '-track-1';
@@ -284,6 +285,7 @@ test('edit a saved take by transcript and export a captioned excerpt without cha
     assert.ok(result.duration > 0.95 && result.duration < 1.5, 'export includes the excerpt minus the full cut');
     assert.ok(result.captionPixels > 30, 'the caption is visibly rendered into the video frame');
     assert.deepEqual(result.digest, originalDigest, 'the original media remains byte-for-byte intact');
+    await reviewFinishedEdit(harness, browser, editor, await readFile(output), sessionId);
     assert.deepEqual(harness.pageErrors, []);
     assert.deepEqual(harness.cspViolations, []);
   } finally {
@@ -457,6 +459,57 @@ test('render and review multiple portrait highlights from a saved take', { timeo
     }));
     assert.ok(dimensions[0] > 0);
     assert.ok(Math.abs(dimensions[0] / dimensions[1] - 9 / 16) < 0.02);
+
+    // Exercise publishing with a local stand-in for Google sign-in and YouTube.
+    await page.evaluate(() => {
+      window.google = { accounts: { oauth2: { initTokenClient: options => ({
+        requestAccessToken: () => options.callback({ access_token: 'fixture-token', scope: options.scope, expires_in: 3600 }),
+      }) } } };
+    });
+    let uploads = 0;
+    let expectedBytes = 0;
+    const session = 'https://www.googleapis.com/upload/youtube/v3/videos?upload_id=clip-test';
+    await page.route('https://www.googleapis.com/youtube/v3/channels?**', route => route.fulfill({
+      json: { items: [{ id: 'fixture-channel', snippet: { title: 'Fixture channel', customUrl: '@fixtureClips' } }] },
+    }));
+    await page.route('https://www.googleapis.com/upload/youtube/v3/videos?**', async route => {
+      const req = route.request();
+      if (req.method() === 'POST') {
+        uploads++;
+        assert.equal(req.postDataJSON().snippet.title, 'Show highlight');
+        assert.equal(req.postDataJSON().status.privacyStatus, 'unlisted');
+        expectedBytes = Number(req.headers()['x-upload-content-length']);
+        return route.fulfill({ status: 200, headers: { Location: session, 'Access-Control-Expose-Headers': 'Location' } });
+      }
+      assert.equal(req.method(), 'PUT');
+      assert.equal(req.url(), session);
+      assert.ok(expectedBytes > 0);
+      const range = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(req.headers()['content-range']);
+      assert.ok(range);
+      const [, start, end, total] = range.map(Number);
+      assert.equal(total, expectedBytes);
+      assert.equal(req.postDataBuffer().length, end - start + 1);
+      if (end + 1 < expectedBytes) return route.fulfill({
+        status: 308, headers: { Range: 'bytes=0-' + end, 'Access-Control-Expose-Headers': 'Range' },
+      });
+      return route.fulfill({ status: 201, json: { id: 'published-clip', status: { privacyStatus: 'unlisted' } } });
+    });
+    const opening = batch.getByRole('listitem').filter({ hasText: 'Opening highlight' });
+    await opening.getByRole('button', { name: 'Publish to YouTube', exact: true }).click();
+    const publisher = opening.getByRole('region', { name: 'Publish Opening highlight to YouTube' });
+    await publisher.getByRole('button', { name: 'Choose channel' }).click();
+    await publisher.getByText('Fixture channel', { exact: true }).waitFor();
+    assert.equal(await publisher.getByRole('link', { name: '@fixtureClips' }).getAttribute('href'), 'https://www.youtube.com/channel/fixture-channel');
+    assert.equal(await publisher.getByLabel('Visibility').inputValue(), 'private');
+    await publisher.getByLabel('Title', { exact: true }).fill('Show highlight');
+    await publisher.getByLabel('Visibility').selectOption('unlisted');
+    assert.equal(uploads, 0, 'opening the form and choosing a channel must never publish');
+    await publisher.getByRole('button', { name: 'Publish to YouTube', exact: true }).click();
+    const link = opening.getByRole('link', { name: 'Open on YouTube' });
+    await link.waitFor();
+    assert.equal(await link.getAttribute('href'), 'https://www.youtube.com/watch?v=published-clip');
+    assert.equal(uploads, 1);
+
     const downloadPromise = page.waitForEvent('download');
     await batch.getByRole('button', { name: 'Download ready clips as ZIP', exact: true }).click();
     const download = await downloadPromise;

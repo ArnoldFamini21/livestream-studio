@@ -8,7 +8,8 @@ const encoder = import.meta.env?.VITE_RECORDING_ENCODER;
 const profile = encoder === 'webcodecs-h264' ? 'h264' : encoder === 'webcodecs' || encoder === 'webcodecs-owned' ? 'vp9' : null;
 export const useStreamingPrimaryRecording = profile !== null;
 /** Opt in to probing for H.264 program capture. */
-export const useProgramHardwareRecording = encoder === 'program-hardware-h264';
+export const usePacedCameraRecording = encoder === 'paced-h264';
+export const useProgramHardwareRecording = encoder === 'program-hardware-h264' || usePacedCameraRecording;
 
 const BROWSER_DRAIN_MS = 200;
 

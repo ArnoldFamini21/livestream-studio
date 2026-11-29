@@ -9,6 +9,7 @@ const USER_NAME_KEY = 'userName';
 const USER_ROLE_KEY = 'userRole';
 const REMEMBERED_DISPLAY_NAME_KEY = 'livestream-studio:display-name';
 const MAX_DISPLAY_NAME_LENGTH = 50;
+const MAX_SAVED_HOST_STUDIOS = 20;
 
 export interface SavedHostStudio {
   id: string;
@@ -130,11 +131,17 @@ function parseSavedHostStudios(raw: string): SavedHostStudio[] {
   }
 }
 
+function newestCreatedFirst(a: SavedHostStudio, b: SavedHostStudio): number {
+  return (Date.parse(b.createdAt || '') || 0) - (Date.parse(a.createdAt || '') || 0);
+}
+
 function mergeHostStudios(primary: SavedHostStudio[], legacy: SavedHostStudio[]): SavedHostStudio[] {
   const byId = new Map<string, SavedHostStudio>();
-  for (const studio of legacy) byId.set(studio.id, studio);
-  for (const studio of primary) byId.set(studio.id, studio);
-  return sortHostStudios(Array.from(byId.values()));
+  // Prefer the primary credentials and fill remaining slots from older browser storage.
+  for (const studio of [...primary, ...legacy.sort(newestCreatedFirst)]) {
+    if (!byId.has(studio.id)) byId.set(studio.id, studio);
+  }
+  return Array.from(byId.values());
 }
 
 function hostTokenKey(roomId: string): string {
@@ -213,10 +220,10 @@ export function readSavedHostStudios(): SavedHostStudio[] {
   const primary = parseSavedHostStudios(getLocalItem(HOST_STUDIOS_STORAGE_KEY));
   const legacy = parseSavedHostStudios(getLocalItem(LEGACY_HOST_STUDIOS_STORAGE_KEY));
   const rooms = mergeHostStudios(primary, legacy);
-  if (legacy.length > 0 && primary.length !== rooms.length) {
-    setLocalItem(HOST_STUDIOS_STORAGE_KEY, JSON.stringify(rooms.slice(0, 20)));
+  if (legacy.length > 0 && primary.length < MAX_SAVED_HOST_STUDIOS && primary.length !== rooms.length) {
+    setLocalItem(HOST_STUDIOS_STORAGE_KEY, JSON.stringify(rooms.slice(0, MAX_SAVED_HOST_STUDIOS)));
   }
-  return rooms;
+  return sortHostStudios(rooms);
 }
 
 export function getSavedHostStudio(roomId: string): SavedHostStudio | null {
@@ -225,9 +232,11 @@ export function getSavedHostStudio(roomId: string): SavedHostStudio | null {
 
 export function upsertSavedHostStudio(studio: SavedHostStudio): SavedHostStudio[] {
   if (!isValidHostToken(studio.hostToken)) return readSavedHostStudios();
-  const next = sortHostStudios([studio, ...readSavedHostStudios().filter((item) => item.id !== studio.id)]).slice(0, 20);
+  const previous = readSavedHostStudios().filter(item => item.id !== studio.id).sort(newestCreatedFirst);
+  // Retain the room just saved before applying the chronological display order.
+  const next = [studio, ...previous].slice(0, MAX_SAVED_HOST_STUDIOS);
   setLocalItem(HOST_STUDIOS_STORAGE_KEY, JSON.stringify(next));
-  return next;
+  return sortHostStudios(next);
 }
 
 export function removeSavedHostStudio(roomId: string): SavedHostStudio[] {

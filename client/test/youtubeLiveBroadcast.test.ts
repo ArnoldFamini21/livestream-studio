@@ -6,6 +6,9 @@ import {
   buildYouTubeBroadcastBody,
   createYouTubeLiveBroadcast,
   describeYouTubeApiError,
+  postYouTubeLiveChatMessage,
+  reconnectYouTubeBroadcast,
+  rescheduleYouTubeBroadcast,
   sanitizeYouTubeText,
 } from '../src/utils/youtubeLiveBroadcast.ts';
 
@@ -135,5 +138,53 @@ describe('connected YouTube broadcasts', () => {
     assert.match(describeYouTubeApiError(403, 'quotaExceeded', ''), /Wait a minute/);
     assert.match(describeYouTubeApiError(401, '', ''), /expired/);
     assert.equal(describeYouTubeApiError(500, '', 'Backend error'), 'Backend error');
+  });
+});
+
+describe('YouTube audience messages and scheduled events', () => {
+  it('sends exactly one destination-specific message and waits for a provider receipt', async () => {
+    const requests: Array<{ url: string; body: unknown }> = [];
+    const send: typeof fetch = async (input, init) => {
+      assert.equal(new Headers(init?.headers).get('Authorization'), 'Bearer owner');
+      requests.push({ url: String(input), body: JSON.parse(String(init?.body)) });
+      return Response.json({ id: 'posted-once' });
+    };
+    await postYouTubeLiveChatMessage('selected-chat', '  Welcome  ', 'owner', send);
+    assert.deepEqual(requests, [{ url: 'https://www.googleapis.com/youtube/v3/liveChat/messages?part=snippet',
+      body: { snippet: { liveChatId: 'selected-chat', type: 'textMessageEvent', textMessageDetails: { messageText: 'Welcome' } } } }]);
+    await assert.rejects(postYouTubeLiveChatMessage('selected-chat', ' ', 'owner', send));
+    await assert.rejects(postYouTubeLiveChatMessage('selected-chat', 'a'.repeat(201), 'owner', send));
+    assert.equal(requests.length, 1);
+    await assert.rejects(postYouTubeLiveChatMessage('selected-chat', 'Question?', 'owner', async () => Response.json({})), /confirm delivery/);
+    await assert.rejects(postYouTubeLiveChatMessage('selected-chat', 'Question?', 'owner', async () => Response.json({
+      error: { errors: [{ reason: 'liveChatEnded' }] },
+    }, { status: 403 })), /chat is closed/);
+  });
+
+  it('updates the original broadcast and restores the original stream key without creating another event', async () => {
+    const methods: string[] = [];
+    const api: typeof fetch = async (input, init) => {
+      const url = new URL(String(input));
+      methods.push(init?.method || 'GET');
+      if (init?.method === 'PUT') {
+        assert.equal(url.searchParams.get('part'), 'snippet');
+        assert.deepEqual(JSON.parse(String(init.body)), { id: 'abc', snippet: { title: 'Show', description: 'Synopsis',
+          scheduledStartTime: '2027-02-03T12:00:00.000Z', scheduledEndTime: '2027-02-03T13:00:00.000Z' } });
+        return Response.json({ id: 'abc' });
+      }
+      if (url.pathname.endsWith('/liveStreams')) {
+        assert.equal(url.searchParams.get('id'), 'original');
+        return Response.json({ items: [{ id: 'original', cdn: { ingestionInfo: { ingestionAddress: 'rtmps://youtube.example/ingest', streamName: 'ephemeral' } } }] });
+      }
+      assert.equal(url.searchParams.get('id'), 'abc');
+      return Response.json({ items: [{ id: 'abc', contentDetails: { boundStreamId: 'original' }, status: { privacyStatus: 'unlisted' },
+        snippet: { title: 'Show', description: 'Synopsis', scheduledStartTime: '2027-02-03T10:00:00Z', scheduledEndTime: '2027-02-03T11:00:00Z', liveChatId: 'chat' } }] });
+    };
+    await rescheduleYouTubeBroadcast('abc', 'Show', '2027-02-03T12:00:00.000Z', 'token', api);
+    const connected = await reconnectYouTubeBroadcast('abc', 'token', api);
+    assert.deepEqual(methods, ['GET', 'PUT', 'GET', 'GET']);
+    assert.equal(connected.streamKey, 'ephemeral');
+    assert.equal(connected.liveChatId, 'chat');
+    assert.equal(connected.watchUrl, 'https://www.youtube.com/watch?v=abc');
   });
 });

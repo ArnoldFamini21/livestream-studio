@@ -29,7 +29,7 @@ function trackKey(track: ExpectedTakeTrack): string {
     origin === 'program' ? track.label : '']);
 }
 
-export type TakeReceiptState = 'recording' | 'transferring' | 'missing' | 'verified';
+export type TakeReceiptState = 'recording' | 'saving' | 'transferring' | 'missing' | 'verified';
 
 export interface TakeChecklistRow {
   key: string;
@@ -43,7 +43,22 @@ export interface TakeChecklistRow {
 export interface TakeChecklist {
   id: string;
   startedAt: string;
+  hasExpectedTracks: boolean;
   rows: TakeChecklistRow[];
+}
+
+export function takeReceiptSummary(take: TakeChecklist): string {
+  const total = take.rows.length;
+  if (!total) return 'No tracks listed yet';
+  const saved = take.rows.filter(row => row.state === 'verified').length;
+  const tracks = (count: number) => count === 1 ? 'track' : 'tracks';
+  if (saved === total) return take.hasExpectedTracks && total > 1
+    ? `All ${total} ${tracks(total)} saved`
+    : `${saved} ${tracks(saved)} saved`;
+  const missing = take.rows.filter(row => row.state === 'missing').length;
+  return missing
+    ? `${missing} ${tracks(missing)} missing · ${saved} of ${total} saved`
+    : `${saved} of ${total} tracks saved`;
 }
 
 export function buildTakeChecklist(
@@ -51,19 +66,27 @@ export function buildTakeChecklist(
   received: Iterable<ReceivedTrackEntry>,
   active: boolean,
   connected: ReadonlySet<string>,
+  savingLocalTracks = false,
 ): TakeChecklist {
   const expected = new Map((manifest.expectedTracks ?? []).map(track => [trackKey(track), track]));
+  const entries = [...received].filter(entry => entry.announcement.sessionId === manifest.takeId);
+  const liveIds = new Set(entries.map(entry => entry.id));
   const observed = new Set<string>();
   const finalized = new Set<string>();
   const rows: TakeChecklistRow[] = [];
   for (const [index, track] of manifest.tracks.entries()) {
-    if (track.status !== 'complete' || track.bytes <= 0) continue;
+    const saved = track.status === 'complete' && track.bytes > 0;
+    if (!saved && track.trackId && liveIds.has(track.trackId)) continue;
     observed.add(trackKey(track));
     if (track.trackId) finalized.add(track.trackId);
-    rows.push({ key: track.trackId ?? 'file:' + index, label: track.label, state: 'verified', bytes: track.bytes });
+    rows.push({
+      key: track.trackId ?? 'file:' + index, label: track.label, bytes: track.bytes,
+      state: saved ? 'verified' : active && track.status === 'recording' ? 'recording' : 'missing',
+      ...(track.origin === 'guest-transfer' ? { participantId: track.participantId, participantName: track.participantName } : {}),
+    });
   }
-  for (const entry of received) {
-    if (entry.announcement.sessionId !== manifest.takeId || finalized.has(entry.id)) continue;
+  for (const entry of entries) {
+    if (finalized.has(entry.id)) continue;
     const label = entry.announcement.label;
     const participant = { id: entry.participantId, name: entry.participantName };
     const track: ExpectedTakeTrack = { participantId: participant.id, participantName: participant.name, label,
@@ -82,11 +105,12 @@ export function buildTakeChecklist(
   for (const [key, track] of expected) {
     if (observed.has(key)) continue;
     rows.push({
-      key, label: track.label, state: active ? 'recording' : 'missing',
+      key, label: track.label, state: active ? 'recording'
+        : savingLocalTracks && track.origin !== 'guest-transfer' ? 'saving' : 'missing',
       ...(track.origin === 'guest-transfer' ? { participantId: track.participantId, participantName: track.participantName } : {}),
     });
   }
-  return { id: manifest.takeId, startedAt: manifest.startedAt, rows };
+  return { id: manifest.takeId, startedAt: manifest.startedAt, hasExpectedTracks: expected.size > 0, rows };
 }
 
 interface StoredTake {

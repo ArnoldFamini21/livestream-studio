@@ -1,3 +1,5 @@
+import { correctNativeAacPriming, prewarmNativeAacPriming } from './nativeAacRecording.ts';
+
 /**
  * Opt-in H.264 program capture (VITE_RECORDING_ENCODER=program-hardware-h264).
  * Select MP4 only on Chromium builds that accept the requested H.264 parameters
@@ -64,10 +66,11 @@ export async function prepareProgramHardwareRecorder(
   audioBitsPerSecond: number,
   environment: ProgramHardwareEnvironment = browserEnvironment(),
 ): Promise<MediaRecorder | null> {
+  prewarmNativeAacPriming(stream.getAudioTracks()[0], audioBitsPerSecond);
   const mimeType = await selectProgramHardwareMimeType(stream, videoBitsPerSecond, environment);
   if (!mimeType) return null;
   try {
-    return new MediaRecorder(stream, { mimeType, videoBitsPerSecond, audioBitsPerSecond });
+    return correctNativeAacPriming(new MediaRecorder(stream, { mimeType, videoBitsPerSecond, audioBitsPerSecond }));
   } catch (error) {
     console.warn('The H.264 program recorder could not be created. Using the default recorder.', error);
     return null;

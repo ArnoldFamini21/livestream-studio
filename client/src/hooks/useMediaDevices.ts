@@ -61,7 +61,9 @@ function liveTrackCount(stream: MediaStream | null): number {
   return stream ? stream.getTracks().filter((track) => track.readyState === 'live').length : 0;
 }
 
-export function useMediaDevices(cameraOnly = false) {
+export function useMediaDevices(cameraOnly = false, getProgramContext?: () => AudioContext) {
+  const programContext = useRef(getProgramContext);
+  programContext.current = getProgramContext;
   const [localStream, setLocalStream] = useState<MediaStream | null>(null);
   const [audioEnabled, setAudioEnabled] = useState(!cameraOnly);
   const preferredCameraKey = cameraOnly ? 'preferredSecondaryCameraDeviceId' : 'preferredVideoDeviceId';
@@ -310,7 +312,7 @@ export function useMediaDevices(cameraOnly = false) {
       setError(acquired.problem
         ? acquired.problem.message
         : acquired.usedFallback ? (cameraOnly ? 'Using another available camera' : 'Preferred device unavailable - using available camera and microphone') : null);
-      const enhancedAudio = createEnhancedAudioStream(stream, nextAudioProcessing);
+      const enhancedAudio = createEnhancedAudioStream(stream, nextAudioProcessing, { getContext: programContext.current });
       stream = enhancedAudio.stream;
       adoptEnhancedAudio(enhancedAudio);
       // Track which devices are actually active
@@ -435,7 +437,7 @@ export function useMediaDevices(cameraOnly = false) {
         if (track.readyState === 'ended') stream.removeTrack(track);
       }
       if (kind === 'audio') {
-        const enhancedAudio = createEnhancedAudioStream(raw, audioProcessingOptionsRef.current);
+        const enhancedAudio = createEnhancedAudioStream(raw, audioProcessingOptionsRef.current, { getContext: programContext.current });
         const track = enhancedAudio.stream.getAudioTracks()[0];
         const sourceTrack = enhancedAudio.sourceTrack || track;
         if (!track) {
@@ -532,7 +534,7 @@ export function useMediaDevices(cameraOnly = false) {
       });
 
       const previousEnhancedAudio = enhancedAudioRef.current;
-      const enhancedAudio = createEnhancedAudioStream(newAudioStream, nextAudioProcessing);
+      const enhancedAudio = createEnhancedAudioStream(newAudioStream, nextAudioProcessing, { getContext: programContext.current });
       const newAudioTrack = enhancedAudio.stream.getAudioTracks()[0];
       const newSourceAudioTrack = enhancedAudio.sourceTrack || newAudioTrack;
       if (!newAudioTrack) {
@@ -734,7 +736,7 @@ export function useMediaDevices(cameraOnly = false) {
                 audio: createAudioTrackConstraints(fallbackAudio.deviceId, audioProcessing),
               });
               const previousEnhancedAudio = enhancedAudioRef.current;
-              const enhancedAudio = createEnhancedAudioStream(newStream, audioProcessing);
+              const enhancedAudio = createEnhancedAudioStream(newStream, audioProcessing, { getContext: programContext.current });
               const newTrack = enhancedAudio.stream.getAudioTracks()[0];
               const newSourceTrack = enhancedAudio.sourceTrack || newTrack;
               if (!newTrack) {

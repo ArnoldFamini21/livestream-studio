@@ -10,6 +10,7 @@ import {
 import { createPreviewRenderOutput, type RenderOutputFile } from '../utils/renderOutputFolder.ts';
 import type { TimeRange } from '../utils/transcriptCleanup.ts';
 import type { CleanedRenderTrack } from './CleanedVideoRender.tsx';
+import type { FinishedEdit } from '../utils/editReview.ts';
 
 type MixableTrack = CleanedRenderTrack & { id: string };
 const INITIAL_MIX: RecordingTrackMixSettings = { tracks: {} };
@@ -34,7 +35,7 @@ function releaseMix(run: MixRun | null) {
 }
 
 export function RecordingTrackMix({
-  tracks, sourceIndex, keepRanges, baseName, sourcePlayhead, value = INITIAL_MIX, onChange, disabled, captions, onDownload,
+  tracks, sourceIndex, keepRanges, baseName, sourcePlayhead, value = INITIAL_MIX, onChange, disabled, captions, onDownload, onRendered,
 }: {
   tracks: CleanedRenderTrack[];
   sourceIndex: number;
@@ -46,6 +47,7 @@ export function RecordingTrackMix({
   disabled: boolean;
   captions?: { cues: ClipCaptionCue[]; style: ClipCaptionStyle };
   onDownload: (blob: Blob, fileName: string) => void;
+  onRendered?: (edit: FinishedEdit) => void;
 }) {
   const id = useId();
   const support = useMemo(getBrowserRenderSupport, []);
@@ -154,6 +156,7 @@ export function RecordingTrackMix({
       const blob = download.type === 'video/mp4' ? download : download.slice(0, download.size, 'video/mp4');
       run.url = URL.createObjectURL(blob);
       setPreview({ blob, url: run.url, name: fileName, revision });
+      onRendered?.({ name: fileName, type: 'video/mp4', durationSeconds: result.durationSeconds, getBlob: async () => blob });
     } catch (reason) {
       const cancelled = run.abort.signal.aborted;
       releaseMix(run);

@@ -129,9 +129,6 @@ export function ControlBar({
   if (isRecording) {
     addTool('Production', recordingPaused ? 'Resume recording' : 'Pause recording', onToggleRecordingPause);
   }
-  if (isHost) {
-    addTool('Audience', unreadChatCount > 0 ? 'Chat · ' + formatUnreadBadge(unreadChatCount) + ' unread' : 'Chat', onOpenChat, 'messages');
-  }
   addTool('Audience', 'Q&A', onOpenWebinarQA, 'questions answers');
   addTool('Audience', 'Polls', onOpenPolls);
   addTool('Audience', captionsActive ? 'Captions on' : 'Captions', onOpenCaptions, 'subtitles transcript');
@@ -173,8 +170,8 @@ export function ControlBar({
             <span>{isScreenSharing ? 'Stop share' : 'Share'}</span>
           </button>
         )}
-        {!isHost && onOpenChat && (
-          <button type="button" className="studio-control" onClick={onOpenChat}
+        {onOpenChat && (
+          <button type="button" className="studio-control" onClick={onOpenChat} title={isHost ? withShortcutHint('Chat', 'open-chat') : 'Chat'}
             aria-label={unreadChatCount > 0 ? 'Open chat, ' + unreadChatCount + ' unread' : 'Open chat'}>
             <StudioIcon name="chat" />
             <span>Chat</span>
@@ -220,11 +217,9 @@ export function ControlBar({
         }}>
           <button type="button" className="studio-control" ref={moreButtonRef} onClick={() => setShowMore(open => !open)}
             aria-label="More tools"
-            aria-description={isHost && unreadChatCount > 0 ? `${unreadChatCount} unread chat messages` : undefined}
             aria-haspopup="dialog" aria-expanded={showMore}>
             <StudioIcon name="more" />
             <span>More</span>
-            {isHost && unreadChatCount > 0 && <span className="studio-control-count" aria-hidden="true">{formatUnreadBadge(unreadChatCount)}</span>}
           </button>
           {showMore && <StudioToolMenu items={items} onDismiss={dismissTools} />}
         </div>

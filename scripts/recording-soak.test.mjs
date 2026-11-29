@@ -70,8 +70,28 @@ test("recording soak ignores a fixed initial A/V offset when measuring drift", (
   const probe = fixture();
   for (const packet of probe.packets.filter(packet => packet.stream_index === 1)) packet.pts_time = String(Number(packet.pts_time) + 0.15);
   assert.ok(inspectPacketTimeline(probe).avDriftMs < 1e-6);
+  assert.throws(() => inspectPacketTimeline(probe, { maxEndpointOffsetMs: 40 }), /A\/V start offset/);
 });
 
+
+test("recording soak measures playable audio and retains the raw encoder packets", () => {
+  const probe = fixture();
+  probe.streams[1].sample_rate = "48000";
+  const audio = probe.packets.filter(row => row.stream_index === 1);
+  audio[0].pts_time = "-0.044";
+  assert.throws(() => inspectPacketTimeline(probe, { maxEndpointOffsetMs: 40 }), /start offset/);
+  audio[0].side_data_list = [{ side_data_type: "Skip Samples", skip_samples: 2112 }];
+  audio.at(-1).duration_time = "0.060";
+  assert.throws(() => inspectPacketTimeline(probe, { maxEndpointOffsetMs: 40 }), /end offset/);
+  audio.at(-1).side_data_list = [{ side_data_type: "Skip Samples", discard_padding: 2400 }];
+  const result = inspectPacketTimeline(probe, { minimumSeconds: 2, maxEndpointOffsetMs: 40 });
+  assert.equal(result.timelines[1].firstPacketSeconds, -0.044);
+  assert.equal(result.timelines[1].firstSeconds, 0);
+  assert.equal(result.timelines[1].packetEndSeconds, 2.05);
+  assert.ok(Math.abs(result.timelines[1].endSeconds - 2) < 1e-9);
+  delete probe.streams[1].sample_rate;
+  assert.throws(() => inspectPacketTimeline(probe), /sample rate/);
+});
 
 test("recording soak rejects absent or empty timestamps rather than coercing them to zero", () => {
   for (const value of [null, undefined, "", " "]) {

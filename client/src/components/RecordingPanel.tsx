@@ -51,6 +51,7 @@ import { alignTranscriptWords, getClipTranscriptAlignment } from '../utils/clipT
 import { LocalAiStatusNote } from './LocalAiStatusNote.tsx';
 import { ClipSmartOptions } from './ClipSmartOptions.tsx';
 import { RecordingClipBatch, type BatchClipOutput } from './RecordingClipBatch.tsx';
+import { YouTubeClipPublisher } from './YouTubeClipPublisher.tsx';
 import { readRecordingTranscriptProject } from '../utils/recordingTranscriptProject.ts';
 import {
   buildEpisodeContentText,
@@ -64,6 +65,8 @@ const RecordingTranscriptEditor = lazy(() => import('./RecordingTranscriptEditor
   .then((module) => ({ default: module.RecordingTranscriptEditor })));
 
 interface RecordingPanelProps {
+  reviewRoomId?: string;
+  getReviewToken?: () => Promise<string>;
   isRecording: boolean;
   isRecordingPaused?: boolean;
   formattedTime: string;
@@ -2439,6 +2442,8 @@ export async function createRecordingDriveHandoffFiles(
 }
 
 export function RecordingPanel({
+  getReviewToken,
+  reviewRoomId,
   isRecording,
   isRecordingPaused = false,
   formattedTime,
@@ -3892,7 +3897,7 @@ export function RecordingPanel({
         setLibraryTrackError(null);
       }
     } catch (err) {
-      console.error('Failed to delete recording session:', err);
+      setLibraryActionError(err instanceof Error ? err.message : 'Could not delete that recording.');
     } finally {
       setLibraryBusyId(null);
     }
@@ -4923,6 +4928,7 @@ export function RecordingPanel({
                       {isSavingClip ? 'Saving...' : clipSaveMessage ? 'Saved' : 'Save to library'}
                     </button>
                   </div>
+                  {clipResult.blob.type.startsWith('video/') && <YouTubeClipPublisher blob={clipResult.blob} label={clipResult.label} />}
                 </div>
               )}
               {clipSaveMessage && <div style={styles.clipSaveMessage}>{clipSaveMessage}</div>}
@@ -5306,6 +5312,8 @@ export function RecordingPanel({
         <RecordingTranscriptEditor
           key={transcriptSession.id}
           session={transcriptSession}
+          reviewStudio={reviewRoomId ? { id: reviewRoomId, name: roomName } : undefined}
+          getReviewToken={getReviewToken}
           loadFiles={loadFiles}
           initialTranscript={activeSessionId === transcriptSession.id ? generatedTranscript : undefined}
           language={captionLanguage}

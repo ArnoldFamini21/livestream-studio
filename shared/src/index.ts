@@ -5,6 +5,7 @@ export * from './watchEvents.js';
 export * from './productionRundown.js';
 export * from './premieres.js';
 export * from './recordingRecovery.js';
+export * from './editReview.js';
 import type { RecordingRecoveryGrant, RecordingRecoveryState } from './recordingRecovery.js';
 import type { ProductionRundown, ProductionRundownStateMessage, ProductionRundownUpdate } from './productionRundown.js';
 import type { WatchEventState } from './watchEvents.js';

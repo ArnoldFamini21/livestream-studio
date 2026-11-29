@@ -39,8 +39,9 @@ export function observeCaptureResources() {
       camera.busyPolls++;
       return;
     }
-    const trackId = recorder.settings.find(isCameraInput).trackId;
-    const sample = { requestedAtMs: performance.now(), recorderId: recorder.id, trackId, status: "no-sender" };
+    const recordedTrackId = recorder.settings.find(isCameraInput).trackId;
+    const trackId = recorder.cameraSource?.trackId ?? recordedTrackId;
+    const sample = { requestedAtMs: performance.now(), recorderId: recorder.id, trackId, recordedTrackId, status: "no-sender" };
     reading = true;
     try {
       for (const [peer, peerId] of soak.peers) {

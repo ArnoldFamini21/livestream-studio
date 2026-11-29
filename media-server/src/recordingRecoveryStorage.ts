@@ -11,9 +11,9 @@ const R2_UNSIGNED_READ_ERROR = Buffer.from(
   '<?xml version="1.0" encoding="UTF-8"?><Error><Code>InvalidArgument</Code><Message>Authorization</Message></Error>',
 );
 
-function configuredRecoveryStorage(env: NodeJS.ProcessEnv) {
+function configuredPrivateStorage(env: NodeJS.ProcessEnv, enabled: boolean) {
   const config = getRecordingObjectStorageConfig(env);
-  if (env.RECORDING_RECOVERY_ENABLED !== 'true' || !config || config.publicBaseUrl) return null;
+  if (!enabled || !config || config.publicBaseUrl) return null;
   try {
     const endpoint = new URL(config.endpoint);
     if (endpoint.username || endpoint.password || endpoint.search || endpoint.hash) return null;
@@ -68,10 +68,10 @@ function readChunkReceipt(headers: Headers): RecoveryChunkReceipt {
 }
 
 export class RecordingRecoveryStorage {
-  constructor(private readonly config: ObjectStorageConfig) {}
+  constructor(private readonly config: ObjectStorageConfig, private readonly namespace = 'recording-recovery') {}
 
   key(...segments: string[]): string {
-    return [this.config.prefix, 'recording-recovery', ...segments].filter(Boolean).join('/');
+    return [this.config.prefix, this.namespace, ...segments].filter(Boolean).join('/');
   }
 
   private request(method: 'GET' | 'HEAD' | 'PUT', key: string, write?: {
@@ -193,8 +193,12 @@ export class RecordingRecoveryStorage {
 }
 
 export function createRecoveryStorageResolver(env: NodeJS.ProcessEnv = process.env) {
-  const config = configuredRecoveryStorage(env);
-  const store = config ? new RecordingRecoveryStorage(config) : null;
+  return createPrivateStorageResolver(env, env.RECORDING_RECOVERY_ENABLED === 'true', 'recording-recovery');
+}
+
+export function createPrivateStorageResolver(env: NodeJS.ProcessEnv, enabled: boolean, namespace: string) {
+  const config = configuredPrivateStorage(env, enabled);
+  const store = config ? new RecordingRecoveryStorage(config, namespace) : null;
   let check: Promise<boolean> | undefined;
   let nextCheckAt = 0;
   return async (): Promise<RecordingRecoveryStorage | null> => {

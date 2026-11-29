@@ -1,5 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ChatMessage, ChatReactionType, Participant, ExternalChatPlatform, ExternalChatStatusPayload } from '@studio/shared';
+import { isYouTubeConnectionConfigured } from '../utils/youtubeLiveBroadcast.ts';
+import { ScheduledYouTubeChatConnection } from './ScheduledYouTubeChatConnection.tsx';
+import type { ScheduledStudioAccess } from '../utils/studioYouTubeSchedule.ts';
+import { YouTubeChatComposer } from './YouTubeChatComposer.tsx';
 import { ChatMessageItem } from './ChatMessageItem.tsx';
 import { StudioIcon } from './StudioIcon.tsx';
 import { FLASH_COMMENT_DURATION_MS, createHighlightedCommentFromChatMessage, isHighlightedCommentSource, type HighlightedComment } from './CommentHighlight.tsx';
@@ -20,6 +24,7 @@ export function StudioChat({
   onReact,
   onToggleStar,
   onTogglePin,
+  scheduledStudio,
   externalChatStatuses,
   onConnectExternalChat,
   onDisconnectExternalChat,
@@ -47,6 +52,7 @@ export function StudioChat({
   onReact: (messageId: string, reaction: ChatReactionType) => void;
   onToggleStar: (messageId: string, starred: boolean) => void;
   onTogglePin: (messageId: string, pinned: boolean) => void;
+  scheduledStudio?: ScheduledStudioAccess;
   externalChatStatuses: Partial<Record<ExternalChatPlatform, ExternalChatStatusPayload>>;
   onConnectExternalChat: (platform: ExternalChatPlatform, liveChatId: string) => void;
   onDisconnectExternalChat: (platform: ExternalChatPlatform) => void;
@@ -216,7 +222,6 @@ export function StudioChat({
         {visibleMessages.length === 0 && <div className="chat-empty">
           <p>{mode === 'social' ? 'Your audience joins here.' : mode === 'starred' ? 'Keep the good ones close.' : mode === 'direct' ? 'A space for private messages.' : mode === 'backstage' ? 'Behind the scenes.' : 'Start the conversation.'}</p>
           <span>{mode === 'social' ? 'Comments from YouTube, Facebook and the watch page appear here.' : mode === 'starred' ? 'Star a public message to find it here.' : mode === 'direct' ? (selectedRecipient ? `Only you and ${selectedRecipient.name} can see this conversation.` : 'Choose a participant to send a private note.') : mode === 'backstage' ? 'Coordinate with the host and backstage team.' : 'Public messages appear here.'}</span>
-          {mode === 'social' && canManageExternalChat && <button type="button" className="chat-text-button" onClick={openConnections}>Connect platforms</button>}
         </div>}
         {visibleMessages.map(message => <ChatMessageItem key={message.id} message={message} isMine={message.senderId === myParticipantId} onReact={onReact} onToggleStar={onToggleStar} onTogglePin={onTogglePin} onFeature={handleFeature} onFlash={handleFlash}
           hostMarkers={Boolean(chatOverlay)} shown={shownIds.has(message.id)} overlayHidden={hiddenIds.has(message.id)}
@@ -225,7 +230,11 @@ export function StudioChat({
           featured={isHighlightedCommentSource(highlightedComment, message.id) && highlightedComment?.displayMode !== 'flash'} />)}
       </div>
       {hasNewMessages && <button type="button" className="chat-new-messages" onClick={() => { containerRef.current?.scrollTo({ top: containerRef.current.scrollHeight, behavior: 'smooth' }); nearBottom.current = true; setHasNewMessages(false); }}>New messages ↓</button>}
-      {readOnly ? <div className="chat-readonly-note"><span>{mode === 'social' ? 'Replies stay where the comment came from.' : 'Your saved public messages.'}</span><button type="button" className="chat-text-button" onClick={() => handleModeChange('public')}>Go to public chat</button></div> : <div className="chat-composer">
+      {mode === 'social' && canManageExternalChat && isYouTubeConnectionConfigured() && externalChatStatuses.youtube?.liveChatId && externalChatStatuses.youtube.status !== 'idle'
+        ? <YouTubeChatComposer key={externalChatStatuses.youtube.liveChatId} liveChatId={externalChatStatuses.youtube.liveChatId} />
+        : mode === 'social' && canManageExternalChat
+          ? <ScheduledYouTubeChatConnection studio={isYouTubeConnectionConfigured() ? scheduledStudio : undefined} onConnect={id => onConnectExternalChat('youtube', id)} onOpenConnections={openConnections} />
+          : readOnly ? <div className="chat-readonly-note"><span>{mode === 'social' ? 'Incoming audience comments.' : 'Your saved public messages.'}</span><button type="button" className="chat-text-button" onClick={() => handleModeChange('public')}>Go to public chat</button></div> : <div className="chat-composer">
         <p className="chat-context-note">{mode === 'backstage' ? 'Visible to the backstage team' : mode === 'direct' ? selectedRecipient ? `Private · to ${selectedRecipient.name}` : 'Choose a recipient to send privately' : publicChatNote(viewerChat ? viewerChat.state.switches.chat : undefined)}</p>
         {typingLabel && <p className="chat-typing" role="status">{typingLabel}</p>}
         <div className="chat-input-row"><input ref={composerRef} className="chat-input" aria-label={mode === 'backstage' ? 'Backstage message' : mode === 'direct' ? 'Private message' : 'Public message'} placeholder={mode === 'direct' && !selectedRecipient ? 'Choose a recipient first' : 'Write a message…'}

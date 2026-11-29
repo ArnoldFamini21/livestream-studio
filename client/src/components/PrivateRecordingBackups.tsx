@@ -3,7 +3,7 @@ import type { RecordingRecoveryTake, RecordingRecoveryTrack } from '@studio/shar
 import { getHostSession } from '../utils/hostSession.ts';
 import { getRecordingFileExtension } from '../utils/recordingMimeTypes.ts';
 import {
-  downloadPrivateRecoveryTrack, listPrivateRecoveryTakes, PrivateRecoveryError, readPrivateRecoveryTake,
+  downloadPrivateRecoveryTrack, PrivateRecoveryError, readPrivateRecoveryTake,
   type PrivateRecoveryReference,
 } from '../utils/recordingCloudRecovery.ts';
 
@@ -32,7 +32,7 @@ async function saveVerifiedTrack(reference: PrivateRecoveryReference, track: Rec
   window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
 }
 
-function PrivateRecordingTake({ reference, hostToken }: { reference: PrivateRecoveryReference; hostToken: string }) {
+export function PrivateRecordingTake({ reference, hostToken }: { reference: PrivateRecoveryReference; hostToken: string }) {
   const [take, setTake] = useState<RecordingRecoveryTake | null>(null);
   const [error, setError] = useState('');
   const [downloading, setDownloading] = useState('');
@@ -82,9 +82,9 @@ function PrivateRecordingTake({ reference, hostToken }: { reference: PrivateReco
         const tracks = take.tracks.filter(track => track.participantId === participant.participantId);
         return <li key={participant.participantId}><div>
           <strong>{participant.participantName}</strong>
-          {tracks.length === 0 && <span>Awaiting upload</span>}
+          {tracks.length === 0 && <span>Awaiting upload. Ask {participant.participantName} to open Finish upload on their recording device.</span>}
           {tracks.map(track => <div key={track.trackId}>
-            <span>{track.label} · {track.status === 'verified' ? 'Verified' : 'Upload incomplete'}</span>
+            <span>{track.label} · {track.status === 'verified' ? 'Verified' : 'Upload incomplete · resume on the recording device'}</span>
             {track.status === 'verified' && <button type="button" disabled={Boolean(downloading)} onClick={() => void download(track)}
               aria-label={`Download ${track.label}`}>
               {downloading === `${track.participantId}:${track.trackId}` ? 'Downloading…' : 'Download'}

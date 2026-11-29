@@ -145,6 +145,7 @@ type RedeemedInviteKind = 'co-host' | 'guest-secure' | 'audience-call';
 
 // In-memory store, snapshotted to PostgreSQL when DATABASE_URL is set.
 interface RoomState {
+  youtubeBroadcastId?: string;
   room: Room;
   participants: Map<string, ParticipantEntry>;
   /** Private id of the public watch page; the room id is the guest join capability and is never published. */
@@ -593,6 +594,7 @@ function createRoomStateFromSnapshot(snapshot: RoomSnapshot): RoomState {
     room: snapshot.room,
     participants: new Map(),
     watchId: session?.watchId || createWatchId(),
+    youtubeBroadcastId: session?.youtubeBroadcastId,
     // No watch id in the snapshot: saved before watch ids existed, so /watch/<roomId> links are out there.
     ...(!session?.watchId || session.legacyWatchByRoomId ? { legacyWatchByRoomId: true } : {}),
     bannedJoinSessionIds: new Set(session?.bannedJoinSessionIds || []),
@@ -643,6 +645,7 @@ function buildRoomSessionSnapshot(roomState: RoomState): RoomSessionSnapshot {
   }
   return {
     watchId: roomState.watchId,
+    ...(roomState.youtubeBroadcastId ? { youtubeBroadcastId: roomState.youtubeBroadcastId } : {}),
     ...(roomState.legacyWatchByRoomId ? { legacyWatchByRoomId: true } : {}),
     ...(roomState.createdByOwner ? { createdByOwner: true } : {}),
     ...(roomState.productionRundown ? { productionRundown: roomState.productionRundown } : {}),
@@ -995,6 +998,14 @@ export function getRoomHostAccess(roomId: string, hostToken: unknown): RoomHostA
     return { status: 'forbidden' };
   }
   return { status: 'ok', room: roomState.room };
+}
+
+export async function saveYouTubeSchedule(roomId: string, broadcastId: string, scheduledFor: string) {
+  const state = rooms.get(roomId);
+  if (!state) throw new Error('Studio no longer exists.');
+  state.youtubeBroadcastId = broadcastId;
+  state.room.scheduledFor = scheduledFor;
+  if (roomSnapshotStore) await roomSnapshotStore.saveRoomSnapshot(buildRoomStateSnapshot(state));
 }
 
 export function registerRoomGuest(

@@ -1,0 +1,13 @@
+.edit-review-page { max-width: 46rem; margin: 0 auto; padding: clamp(1.1rem, 4vw, 3rem); color: var(--text-primary); }
+.edit-review-page h1 { margin-bottom: 1.25rem; font-size: clamp(1.25rem, 4vw, 2rem); overflow-wrap: anywhere; }
+.edit-review-player, .edit-review-player form, .edit-review-host section { display: grid; gap: .8rem; }
+.edit-review-player video { display: block; width: 100%; max-height: 60vh; background: #111; border-radius: .45rem; }
+.edit-review-page button, .edit-review-host button { padding: .45rem .8rem; border-radius: .4rem; border: 1px solid var(--border); background: var(--bg-secondary); color: var(--text-primary); cursor: pointer; }
+.edit-review-player form button { justify-self: start; }
+.edit-review-player label, .edit-review-host label { display: grid; gap: .3rem; }
+.edit-review-player textarea, .edit-review-player input, .edit-review-host input, .edit-review-host select { color: var(--text-primary); background: var(--bg-secondary); padding: .5rem; min-width: 0; border: 1px solid var(--border); border-radius: .35rem; }
+.edit-review-player textarea { min-height: 4rem; }
+.edit-review-player ul { list-style: none; padding: 0; }
+.edit-review-player li { display: flex; align-items: baseline; gap: .6rem; margin-block: .45rem; overflow-wrap: anywhere; white-space: pre-wrap; }
+.edit-review-host { margin-top: .75rem; }
+.edit-review-host section { margin-block: .75rem; }

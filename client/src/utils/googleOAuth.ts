@@ -23,7 +23,7 @@ export interface GoogleTokenAuthorizerOptions {
 
 export interface GoogleTokenAuthorizer {
   clear(): void;
-  authorize(): Promise<string>;
+  authorize(prompt?: 'select_account'): Promise<string>;
 }
 
 export function isGoogleOAuthClientId(value: string): boolean {
@@ -31,7 +31,8 @@ export function isGoogleOAuthClientId(value: string): boolean {
 }
 
 export function createGoogleTokenAuthorizer(options: GoogleTokenAuthorizerOptions): GoogleTokenAuthorizer {
-  const timeoutMs = options.timeoutMs ?? 90000;
+  // A first connection can involve several Google account, brand and consent screens.
+  const timeoutMs = options.timeoutMs ?? 5 * 60_000;
   const requiredScopes = options.scope.split(/\s+/).filter(Boolean);
   let token: string | null = null;
   let expiresAt = 0;
@@ -39,9 +40,9 @@ export function createGoogleTokenAuthorizer(options: GoogleTokenAuthorizerOption
   let generation = 0;
   return {
     clear() { token = null; expiresAt = 0; generation += 1; },
-    authorize(): Promise<string> {
-      if (token && Date.now() < expiresAt - 300000) return Promise.resolve(token);
+    authorize(prompt?: 'select_account'): Promise<string> {
       if (pending) return pending;
+      if (!prompt && token && Date.now() < expiresAt - 300000) return Promise.resolve(token);
       const oauth = options.getOAuth();
       if (!oauth) return Promise.reject(new Error('Google sign-in is loading. Please try again.'));
       const currentGeneration = generation;
@@ -67,7 +68,7 @@ export function createGoogleTokenAuthorizer(options: GoogleTokenAuthorizerOption
             error_callback: error => finish(new Error(error.type === 'popup_closed'
               ? 'Google sign-in was closed. Try again when you are ready.'
               : 'Allow the Google sign-in popup for this site, then try again.')),
-          }).requestAccessToken({ prompt: '' });
+          }).requestAccessToken({ prompt: prompt ?? '' });
         } catch { finish(new Error('Google sign-in could not open. Please try again.')); }
       });
       pending = request;

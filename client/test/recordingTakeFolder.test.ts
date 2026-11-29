@@ -36,6 +36,12 @@ describe('take folder layout', () => {
     assert.equal(second.path, 'Studio/2026-11-05 2130 take/maria (2)/mic.webm');
   });
 
+  it('reserves distinct filenames for concurrent tracks in the same participant folder', async () => {
+    const take = await openTakeFolder(new MemoryDirectoryHandle('SSD'), { studioName: 'Studio', startedAt });
+    const writers = await Promise.all([1, 2, 3].map(() => take.createTrackWriter('Host', 'camera.mp4')));
+    assert.deepEqual(writers.map(writer => writer.fileName).sort(), ['camera 2.mp4', 'camera 3.mp4', 'camera.mp4']);
+  });
+
   it('never mixes a new take into an earlier take folder from the same minute', async () => {
     const root = new MemoryDirectoryHandle('SSD');
     const first = await openTakeFolder(root, { studioName: 'Studio', startedAt });
@@ -83,6 +89,21 @@ describe('take folder layout', () => {
     assert.deepEqual(root.list(), [writer.path]);
   });
 
+  it('bounds each final write even when a recorder delivers one oversized chunk', async () => {
+    const writes: number[] = [];
+    const root = new MemoryDirectoryHandle('SSD', { onWrite(name, size) {
+      if (name === 'camera.webm') writes.push(size);
+    } });
+    const take = await openTakeFolder(root, { studioName: 'Studio', startedAt });
+    const writer = await take.createTrackWriter('Host', 'camera.webm');
+    const bytes = new Uint8Array(9 * 1024 * 1024);
+    bytes[bytes.length - 1] = 197;
+    await writer.append(new Blob([bytes]));
+    const saved = await writer.finish();
+    assert.deepEqual(writes, [4 << 20, 4 << 20, 1 << 20]);
+    assert.deepEqual(new Uint8Array(await saved.arrayBuffer()), bytes);
+  });
+
   it('aborts a failed later batch and removes the placeholder without losing the parts', async () => {
     const finalWrites: number[] = [];
     const fileName = 'camera.webm';
@@ -98,7 +119,7 @@ describe('take folder layout', () => {
     for (let index = 0; index < 5; index++) await writer.append(part);
 
     await assert.rejects(writer.finish(), /parts remain in “camera.webm.parts”/);
-    assert.deepEqual(finalWrites, [16 * 1024 * 1024]);
+    assert.deepEqual(finalWrites, [4 * 1024 * 1024]);
     assert.equal(writer.committedBytes(), 5 * part.size);
     assert.equal((await writer.snapshot()).size, 5 * part.size);
     assert.equal(root.list().filter(path => path.endsWith('.part')).length, 5);
@@ -119,6 +140,68 @@ describe('take folder layout', () => {
     await assert.rejects(writer.finish(), /already exists/);
     assert.equal(await blobText(await root.readFile(writer.path)), 'existing');
     assert.equal(await blobText(await writer.snapshot()), 'recording');
+  });
+
+  it('stages a large video during capture and closes the assembled file without copying again at stop', async () => {
+    const finalWrites: number[] = [];
+    const root = new MemoryDirectoryHandle('SSD', { onWrite(name, bytes) {
+      if (name === 'picture.mp4') finalWrites.push(bytes);
+    } });
+    const take = await openTakeFolder(root, { studioName: 'Studio', startedAt });
+    const writer = await take.createTrackWriter('Host', 'picture.mp4');
+    const data = new Uint8Array(4 * 1024 * 1024);
+    for (const value of [11, 37, 98]) { data.fill(value); await writer.append(new Blob([data])); }
+    for (let i = 0; i < 200 && finalWrites.length < 3; i++) await new Promise(resolve => setTimeout(resolve, 5));
+    assert.equal(finalWrites.length, 3);
+    assert.equal(root.list().filter(name => name.endsWith('.part')).length, 3, 'recovery parts survive until close');
+    assert.equal((await root.readFile(writer.path)).size, 0, 'staged writes remain private until close');
+    const saved = await writer.finish();
+    assert.equal(finalWrites.length, 3, 'no second whole-file copy at stop');
+    const bytes = new Uint8Array(await saved.arrayBuffer());
+    assert.deepEqual([bytes[0], bytes[data.length], bytes[data.length * 2]], [11, 37, 98]);
+    assert.deepEqual(root.list(), [writer.path]);
+  });
+
+  it('preserves another file that replaces the empty destination during progressive capture', async () => {
+    const root = new MemoryDirectoryHandle('SSD');
+    const take = await openTakeFolder(root, { studioName: 'Studio', startedAt });
+    const writer = await take.createTrackWriter('Host', 'picture.mp4');
+    await writer.append(new Blob([new Uint8Array(8 * 1024 * 1024)]));
+    const participant = await take.directory.getDirectoryHandle('Host');
+    for (let i = 0; i < 200 && !root.list().includes(writer.path); i++) await new Promise(resolve => setTimeout(resolve, 5));
+    await participant.removeEntry!('picture.mp4');
+    const replacement = await participant.getFileHandle('picture.mp4', { create: true });
+    const edited = await replacement.createWritable();
+    await edited.write(new Blob(['existing recording']));
+    await edited.close();
+    await assert.rejects(writer.finish(), /already exists/);
+    assert.equal(await blobText(await replacement.getFile()), 'existing recording');
+    assert.equal((await writer.snapshot()).size, 8 * 1024 * 1024);
+  });
+
+  it('finishes from the durable parts after a temporary staged write failure', async () => {
+    let failNextVideoWrite = true;
+    const root = new MemoryDirectoryHandle('SSD', { failWrite(name) {
+      if (name !== 'camera.mp4' || !failNextVideoWrite) return false;
+      failNextVideoWrite = false;
+      return true;
+    } });
+    const take = await openTakeFolder(root, { studioName: 'Studio', startedAt });
+    const writer = await take.createTrackWriter('Host', 'camera.mp4');
+    const video = new Uint8Array(8 * 1024 * 1024).fill(82);
+    await writer.append(new Blob([video]));
+    assert.deepEqual(new Uint8Array(await (await writer.finish()).arrayBuffer()), video);
+    assert.deepEqual(root.list(), [writer.path]);
+  });
+
+  it('discards an active staged video and its original parts on explicit cancellation', async () => {
+    const root = new MemoryDirectoryHandle('SSD');
+    const take = await openTakeFolder(root, { studioName: 'Studio', startedAt });
+    const writer = await take.createTrackWriter('Host', 'camera.mp4');
+    await writer.append(new Blob([new Uint8Array(8 * 1024 * 1024)]));
+    for (let i = 0; i < 200 && !root.list().includes(writer.path); i++) await new Promise(resolve => setTimeout(resolve, 5));
+    await writer.abort();
+    assert.deepEqual(root.list(), []);
   });
 
   it('writes the manifest as JSON', async () => {

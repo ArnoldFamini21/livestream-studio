@@ -1,15 +1,19 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { useTranscriptionJob } from '../hooks/useTranscriptionJob.ts';
-import type { LocalRecordingFileRecord, LocalRecordingSession } from '../hooks/useRecordingLibrary.ts';
+import type { LocalRecordingFileRecord, LocalRecordingSession, ReviewStudio } from '../hooks/useRecordingLibrary.ts';
 import type { ClipCaptionStyle } from '../utils/clipCaptions.ts';
 import { readRecordingTranscriptProject, saveRecordingTranscriptProject } from '../utils/recordingTranscriptProject.ts';
 import { selectRecordingTranscriptionCandidate, type RecordingTranscriptionResult } from '../utils/recordingTranscription.ts';
 import { createTranscriptEditDraft, type RecordingTranscriptProject } from '../utils/transcriptEditing.ts';
 import { TranscriptCleanup } from './TranscriptCleanup.tsx';
 import { TranscriptionEngineControls } from './TranscriptionEngineControls.tsx';
+import { ShareEditReview } from './ShareEditReview.tsx';
+import type { FinishedEdit } from '../utils/editReview.ts';
 
 interface RecordingTranscriptEditorProps {
   session: LocalRecordingSession;
+  reviewStudio?: ReviewStudio;
+  getReviewToken?: () => Promise<string>;
   loadFiles: (sessionId: string) => Promise<LocalRecordingFileRecord[]>;
   initialTranscript?: RecordingTranscriptionResult | null;
   language?: string;
@@ -34,6 +38,8 @@ function findProjectSource(files: LocalRecordingFileRecord[], project: Recording
 
 export function RecordingTranscriptEditor({
   session,
+  getReviewToken,
+  reviewStudio,
   loadFiles,
   initialTranscript,
   language,
@@ -49,6 +55,7 @@ export function RecordingTranscriptEditor({
   const [saved, setSaved] = useState<RecordingTranscriptProject | null>(null);
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
+  const [finished, setFinished] = useState<FinishedEdit[]>([]);
   const [closeRequested, setCloseRequested] = useState(false);
   const job = useTranscriptionJob();
   const latestProject = useRef(project);
@@ -177,6 +184,7 @@ export function RecordingTranscriptEditor({
           tracks={files}
           sourceTrackIndex={files.indexOf(source)}
           studioName={session.roomName}
+          onRendered={getReviewToken ? edit => setFinished(current => [edit, ...current.filter(previous => previous.name !== edit.name)].slice(0, 8)) : undefined}
           markers={session.markers}
           editor={{
             draft: project.edit,
@@ -189,6 +197,7 @@ export function RecordingTranscriptEditor({
           }}
           onDownload={onDownload}
         />}
+        {getReviewToken && reviewStudio && <ShareEditReview session={session.id} studio={reviewStudio} getToken={getReviewToken} files={finished} />}
       </div>
       {error && <p className="recording-transcript-editor__error" role="alert">{error}</p>}
       {project && <footer className="recording-transcript-editor__footer">

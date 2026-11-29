@@ -29,6 +29,7 @@ export interface RoomSnapshot {
  * single-use invite links.
  */
 export interface RoomSessionSnapshot {
+  youtubeBroadcastId?: string;
   watchId?: string;
   /** The studio was created through the owner gate. */
   createdByOwner?: boolean;
@@ -65,6 +66,7 @@ export function normalizeRoomSessionSnapshot(value: unknown): RoomSessionSnapsho
   if (!value || typeof value !== 'object') return undefined;
   const input = value as Record<string, unknown>;
   const result: RoomSessionSnapshot = {};
+  if (typeof input.youtubeBroadcastId === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(input.youtubeBroadcastId)) result.youtubeBroadcastId = input.youtubeBroadcastId;
   const watchId = safeText(input.watchId, 64);
   if (/^[A-Za-z0-9_-]{12,64}$/.test(watchId)) result.watchId = watchId;
   if (input.createdByOwner === true) result.createdByOwner = true;

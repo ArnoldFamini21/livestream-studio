@@ -18,6 +18,7 @@ export interface MemoryFsOptions {
 export class MemoryFileHandle {
   readonly kind = 'file';
   data = new Blob([]);
+  private modified = Date.now();
   constructor(readonly name: string, private readonly options: MemoryFsOptions, readonly events: string[]) {}
 
   async createWritable(options: { keepExistingData?: boolean } = {}) {
@@ -40,6 +41,7 @@ export class MemoryFileHandle {
         if (closed) return;
         closed = true;
         this.data = next;
+        this.modified = Math.max(Date.now(), this.modified + 1);
         this.events.push(`close:${this.name}`);
       },
       abort: async () => { closed = true; },
@@ -47,8 +49,9 @@ export class MemoryFileHandle {
   }
 
   async getFile() {
-    return new File([this.data], this.name, { type: '' });
+    return new File([this.data], this.name, { type: '', lastModified: this.modified });
   }
+  async isSameEntry(other: unknown) { return this === other; }
 }
 
 export class MemoryDirectoryHandle {

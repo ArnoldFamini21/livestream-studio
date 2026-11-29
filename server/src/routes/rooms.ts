@@ -1,4 +1,5 @@
 import { Router, type Response } from 'express';
+import { createYouTubeLiveBroadcast, getPublishingChannel, rescheduleYouTubeBroadcast, YouTubeApiError, type StudioYouTubeSchedule } from '@studio/shared/youtubeLive';
 import type { Room } from '@studio/shared';
 import { getAccountMailer } from './auth.js';
 import { buildInviteEmail, InviteEmailError, validateInviteEmailRequest } from '../services/inviteEmail.js';
@@ -6,6 +7,8 @@ import {
   assertRegistrationHostAccess,
   createRoom,
   getRoomRegistrantList,
+  getRoomHostAccess,
+  saveYouTubeSchedule,
   getRooms,
   issuePremiereSetup,
   recoverHostAccess,
@@ -184,6 +187,72 @@ roomRouter.post('/:id/host-access', (req, res) => {
   }
 
   res.status(403).json({ error: 'A valid private host credential is required.', code: 'HOST_TOKEN_INVALID' });
+});
+
+// The linked YouTube id is host-only, including for unlisted shows.
+roomRouter.use('/:id/youtube-schedule', (req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const access = getRoomHostAccess(req.params.id, req.get('x-host-token'));
+  if (access.status === 'not_found') { res.status(404).json({ error: 'Studio not found.' }); return; }
+  if (access.status !== 'ok') { res.status(403).json({ error: 'Host access is required.' }); return; }
+  next();
+});
+
+function youtubeSchedule(roomId: string): StudioYouTubeSchedule {
+  const state = getRooms().get(roomId)!;
+  return { title: state.room.name, scheduledFor: state.room.scheduledFor, broadcastId: state.youtubeBroadcastId };
+}
+
+roomRouter.get('/:id/youtube-schedule', (req, res) => { res.json(youtubeSchedule(req.params.id)); });
+const schedulingYouTube = new Set<string>();
+roomRouter.post('/:id/youtube-schedule', async (req, res) => {
+  const id = req.params.id;
+  const state = getRooms().get(id)!;
+  const start = typeof req.body?.scheduledFor === 'string' ? Date.parse(req.body.scheduledFor) : NaN;
+  if (!Number.isFinite(start) || start <= Date.now()) { res.status(400).json({ error: 'Choose a start time in the future.' }); return; }
+  if (!state.room.scheduledFor || state.room.premiere || state.room.status === 'ended' || state.liveStreamStartedAt || state.recordingSessionId) {
+    res.status(409).json({ error: 'Choose an upcoming studio that has not started or been set up as a premiere.' }); return;
+  }
+  if (schedulingYouTube.has(id)) { res.status(409).json({ error: 'A YouTube schedule change is in progress. Retry in a moment.' }); return; }
+  const scheduledFor = new Date(start).toISOString();
+  if (state.room.scheduledFor !== req.body.expectedScheduledFor && state.room.scheduledFor !== scheduledFor) {
+    res.status(409).json({ error: 'The show time changed. Reopen the event to see its current schedule.' }); return;
+  }
+  const token = req.get('authorization')?.match(/^Bearer ([^\s]{1,8192})$/i)?.[1];
+  if (!token) { res.status(401).json({ error: 'Sign in to YouTube to schedule this show.' }); return; }
+  const privacy = req.body?.privacyStatus;
+  if (!state.youtubeBroadcastId && privacy !== 'public' && privacy !== 'unlisted' && privacy !== 'private') {
+    res.status(400).json({ error: 'Choose a YouTube visibility.' }); return;
+  }
+  const expectedChannelId = req.body?.expectedChannelId;
+  if (!state.youtubeBroadcastId && (typeof expectedChannelId !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(expectedChannelId))) {
+    res.status(400).json({ error: 'Choose and confirm a YouTube channel for this broadcast.' }); return;
+  }
+  schedulingYouTube.add(id);
+  try {
+    let broadcastId = state.youtubeBroadcastId;
+    if (!broadcastId) {
+      const channel = await getPublishingChannel({ token });
+      if (channel.id !== expectedChannelId) {
+        res.status(409).json({ error: 'The signed-in YouTube channel changed. Choose your channel again.' });
+        return;
+      }
+      const result = await createYouTubeLiveBroadcast({ title: state.room.name, scheduledStartTime: scheduledFor, privacyStatus: privacy }, { token });
+      broadcastId = result.broadcastId;
+    } else if (state.room.scheduledFor !== scheduledFor) {
+      await rescheduleYouTubeBroadcast(broadcastId, state.room.name, scheduledFor, token);
+    }
+    await saveYouTubeSchedule(id, broadcastId, scheduledFor);
+    res.json(youtubeSchedule(id));
+  } catch (error) {
+    if (error instanceof YouTubeApiError) {
+      res.status(error.status >= 500 ? 502 : error.status).json({ error: error.message });
+    } else {
+      res.status(502).json({ error: 'The YouTube schedule could not be confirmed. Retry for this same studio.' });
+    }
+  } finally {
+    schedulingYouTube.delete(id);
+  }
 });
 
 roomRouter.post('/:id/premiere', async (req, res) => {

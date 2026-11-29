@@ -18,6 +18,7 @@ on:
           - browser
           - browser-drain
           - program-hardware-h264
+          - paced-h264
           - webcodecs
           - webcodecs-owned
           - webcodecs-h264
