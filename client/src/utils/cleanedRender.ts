@@ -15,7 +15,7 @@ import { MIX_SAMPLE_RATE, mixRecordingAudio, type MixPictureRun, type RecordingM
 /**
  * Renders a cleaned track or multitrack edit to MP4 entirely in this browser.
  *
- *   WebM/Matroska (BlobSource reads the file in pieces, so a long recording
+ *   MP4 or WebM/Matroska (BlobSource reads the file in pieces, so a long recording
  *   on the SSD is never loaded into memory)
  *   -> VideoDecoder / AudioDecoder (WebCodecs, via mediabunny)
  *   -> frames outside the kept ranges are dropped, kept ones re-timed
@@ -101,6 +101,9 @@ export async function renderCleanedTrack(input: CleanedRenderInput): Promise<Cle
     if (videoTrack && !decodableVideo) {
       throw new Error(`This browser cannot decode the ${videoTrack.codec || 'video'} picture of ${input.label}.`);
     }
+    if (audioTrack && !decodableAudio) {
+      throw new Error(`This browser cannot decode the ${audioTrack.codec || 'recorded'} audio in ${input.label}.`);
+    }
     if (input.audioMix && !decodableVideo) throw new Error(`${input.label} has no decodable picture. Choose another track.`);
     if (!decodableVideo && !decodableAudio) throw new Error(`${input.label} has no picture or sound this browser can decode.`);
 
@@ -145,12 +148,9 @@ export async function renderCleanedTrack(input: CleanedRenderInput): Promise<Cle
       const numberOfChannels = decodableAudio ? await decodableAudio.getNumberOfChannels() : 1;
       const sampleRate = decodableAudio ? await decodableAudio.getSampleRate() : MIX_SAMPLE_RATE;
       audioCodec = await mb.getFirstEncodableAudioCodec([...AUDIO_CODEC_PREFERENCE], { numberOfChannels, sampleRate, bitrate: AUDIO_BITRATE });
-      if (audioCodec) {
-        audioSource = new mb.AudioSampleSource({ codec: audioCodec as (typeof AUDIO_CODEC_PREFERENCE)[number], bitrate: AUDIO_BITRATE });
-        output.addAudioTrack(audioSource);
-      } else if (input.audioMix || !videoSource) {
-        throw new Error('This browser has no audio encoder for MP4 (AAC or Opus).');
-      }
+      if (!audioCodec) throw new Error('This browser has no audio encoder for MP4 (AAC or Opus).');
+      audioSource = new mb.AudioSampleSource({ codec: audioCodec as (typeof AUDIO_CODEC_PREFERENCE)[number], bitrate: AUDIO_BITRATE });
+      output.addAudioTrack(audioSource);
     }
 
     await output.start();

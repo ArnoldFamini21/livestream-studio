@@ -88,14 +88,25 @@ async function seedMixTracks(page) {
   }, { sessionId, fileId, cameraBytes });
 }
 
-async function seedTake(page, durationSeconds = 3.5, sparsePicture = false) {
+async function seedTake(page, durationSeconds = 3.5, sparsePicture = false, withOpus = false) {
   let filter = `color=c=0x102a57:s=320x180:r=20:d=${durationSeconds},drawbox=color=0x315426:t=fill:enable='gte(t,2.2)'`;
   // Keep the green picture active across the 2.4 s camera cut without emitting a new frame until 3.05 s.
   if (sparsePicture) filter += ",select='not(between(t,2.25,3.0))'";
-  const encoded = await makeEditorPicture(filter);
-  return page.evaluate(async ({ sessionId, fileId, durationSeconds, encoded }) => {
-    const blob = new Blob([Uint8Array.from(atob(encoded), char => char.charCodeAt(0))], { type: 'video/webm' });
-    const fileName = 'test-program.webm';
+  let encoded;
+  if (withOpus) {
+    const { stdout } = await run(ffmpeg, ['-v', 'error', '-f', 'lavfi', '-i', filter,
+      '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000', '-t', String(durationSeconds),
+      '-c:v', 'libx264', '-profile:v', 'baseline', '-level:v', '3.0', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+      '-g', '20', '-threads', '1', '-c:a', 'libopus', '-b:a', '32k', '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
+      '-f', 'mp4', 'pipe:1'], { encoding: 'buffer' });
+    encoded = stdout.toString('base64');
+  } else {
+    encoded = await makeEditorPicture(filter);
+  }
+  return page.evaluate(async ({ sessionId, fileId, durationSeconds, encoded, withOpus }) => {
+    const type = withOpus ? 'video/mp4;codecs=avc1,opus' : 'video/webm';
+    const blob = new Blob([Uint8Array.from(atob(encoded), char => char.charCodeAt(0))], { type });
+    const fileName = withOpus ? 'test-program.mp4' : 'test-program.webm';
     const metadata = { id: fileId, label: 'Program', fileName, size: blob.size, type: blob.type, kind: 'program' };
     const open = indexedDB.open('livestream-studio-recording-library', 1);
     open.onupgradeneeded = () => {
@@ -118,19 +129,18 @@ async function seedTake(page, durationSeconds = 3.5, sparsePicture = false) {
       tx.onerror = () => reject(tx.error);
     });
     db.close();
-    return { sourceSize: blob.size, digest: Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', await blob.arrayBuffer()))) };
-  }, { sessionId, fileId, durationSeconds, encoded });
+    return { fileName, sourceSize: blob.size, digest: Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', await blob.arrayBuffer()))) };
+  }, { sessionId, fileId, durationSeconds, encoded, withOpus });
 }
 
-async function seedEdit(page, sourceSize, durationSeconds = 3.5) {
-  return page.evaluate(async ({ sessionId, fileId, sourceSize, durationSeconds }) => {
+async function seedEdit(page, sourceSize, durationSeconds = 3.5, fileName = 'test-program.webm') {
+  return page.evaluate(async ({ sessionId, fileId, sourceSize, durationSeconds, fileName }) => {
     const db = await new Promise((resolve, reject) => {
       const open = indexedDB.open('livestream-studio-recording-library', 2);
       open.onsuccess = () => resolve(open.result);
       open.onerror = () => reject(open.error);
     });
     const tx = db.transaction('transcript-projects', 'readwrite');
-    const fileName = 'test-program.webm';
     tx.objectStore('transcript-projects').put({
       sourceId: fileId, sourceSize,
       transcript: {
@@ -152,10 +162,12 @@ async function seedEdit(page, sourceSize, durationSeconds = 3.5) {
       tx.onerror = () => reject(tx.error);
     });
     db.close();
-  }, { sessionId, fileId, sourceSize, durationSeconds });
+  }, { sessionId, fileId, sourceSize, durationSeconds, fileName });
 }
 
-test('edit a saved take by transcript and export a captioned excerpt without changing the source', { timeout: 75_000 }, async () => {
+for (const withOpus of [false, true]) test(
+  'edit a saved take by transcript and export a captioned excerpt from ' + (withOpus ? 'H.264/Opus MP4' : 'silent WebM'),
+  { timeout: 75_000 }, async t => {
   const harness = await startHarness();
   try {
     const browser = await harness.browser('transcript-editor', {
@@ -168,7 +180,18 @@ test('edit a saved take by transcript and export a captioned excerpt without cha
     const fixtureUrl = harness.url + '/editor-fixture';
     await seedPage.route(fixtureUrl, (route) => route.fulfill({ contentType: 'text/html', body: '<!doctype html><title>Recording fixture</title>' }));
     await seedPage.goto(fixtureUrl);
-    const { sourceSize, digest: originalDigest } = await seedTake(seedPage);
+    if (withOpus) {
+      const supported = await seedPage.evaluate(async () => {
+        if (!window.VideoDecoder || !window.AudioDecoder) return false;
+        const [video, audio] = await Promise.all([
+          VideoDecoder.isConfigSupported({ codec: 'avc1.42c01e', codedWidth: 320, codedHeight: 180 }),
+          AudioDecoder.isConfigSupported({ codec: 'opus', sampleRate: 48_000, numberOfChannels: 1 }),
+        ]);
+        return video.supported && audio.supported;
+      });
+      if (!supported) { t.skip('This browser cannot decode the H.264/Opus recording profile.'); return; }
+    }
+    const { fileName, sourceSize, digest: originalDigest } = await seedTake(seedPage, 3.5, false, withOpus);
     await seedPage.close();
     const { page } = await createStudio(browser, { url: harness.url, name: 'Transcript editor test' });
     await page.getByRole('button', { name: 'More tools', exact: true }).click();
@@ -177,7 +200,7 @@ test('edit a saved take by transcript and export a captioned excerpt without cha
     const openEditor = page.getByRole('button', { name: 'Edit transcript', exact: true });
     await openEditor.waitFor();
     // Opening the real library migrated the legacy database without touching the take.
-    await seedEdit(page, sourceSize);
+    await seedEdit(page, sourceSize, 3.5, fileName);
     await openEditor.click();
     const editor = page.getByRole('dialog', { name: 'Transcript editor' });
     const word = (name) => editor.getByRole('group', { name: 'Timed transcript' }).getByRole('button', { name, exact: true });
@@ -217,8 +240,19 @@ test('edit a saved take by transcript and export a captioned excerpt without cha
       throw new Error((await editor.getByRole('alert').allTextContents()).join(' ') || 'The edited clip was not downloaded.', { cause: error });
     });
     assert.match(download.suggestedFilename(), /_clip.*\.mp4$/);
-    const output = path.join(harness.artifactDir, 'captioned-excerpt.mp4');
+    const output = path.join(harness.artifactDir, withOpus ? 'captioned-opus-excerpt.mp4' : 'captioned-excerpt.mp4');
     await download.saveAs(output);
+    const { stdout: streams } = await run(process.env.FFPROBE_PATH || 'ffprobe', ['-v', 'error', '-select_streams', 'a',
+      '-show_entries', 'stream=codec_type', '-of', 'csv=p=0', output]);
+    assert.equal(streams.trim(), withOpus ? 'audio' : '');
+    if (withOpus) {
+      const { stdout: pcm } = await run(ffmpeg, ['-v', 'error', '-threads', '1', '-i', output,
+        '-map', '0:a:0', '-ac', '1', '-ar', '8000', '-f', 's16le', 'pipe:1'], { encoding: 'buffer' });
+      assert.ok(pcm.length > 8000, 'the excerpt must contain decoded audio after the cuts');
+      let energy = 0;
+      for (let i = 0; i < pcm.length; i += 2) energy += (pcm.readInt16LE(i) / 32768) ** 2;
+      assert.ok(Math.sqrt(energy / (pcm.length / 2)) > 0.02, 'the tone must survive the edit and MP4 export');
+    }
     const result = await page.evaluate(async ({ media, fileId }) => {
       const video = document.createElement('video');
       const url = URL.createObjectURL(new Blob([Uint8Array.from(atob(media), (char) => char.charCodeAt(0))], { type: 'video/mp4' }));

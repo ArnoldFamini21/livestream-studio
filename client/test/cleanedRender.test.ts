@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
+import { Input, InputVideoTrack, VideoSampleSink } from 'mediabunny';
 
 import {
   mapVideoFrames,
@@ -103,6 +104,49 @@ describe('cleaned render planning', () => {
       output: { writable: null, complete: async () => ({ savedTo: '' }), discard: async () => {} },
     }), /Nothing of Program is kept/);
   });
+});
+
+describe('cleaned export preserves source audio', () => {
+  for (const mode of ['unsupported decoder', 'unsupported encoder', 'no audio track'] as const) {
+    it(mode, async t => {
+      const video = Object.create(InputVideoTrack.prototype);
+      Object.assign(video, {
+        canDecode: async () => true, getDisplayWidth: async () => 320, getDisplayHeight: async () => 180,
+      });
+      t.mock.method(Input.prototype, 'getPrimaryVideoTrack', async () => video);
+      t.mock.method(Input.prototype, 'getPrimaryAudioTrack', async () => mode === 'no audio track' ? null : {
+        codec: 'opus', canDecode: async () => mode !== 'unsupported decoder',
+        getSampleRate: async () => 48_000, getNumberOfChannels: async () => 1,
+      });
+      t.mock.method(Input.prototype, 'getFirstTimestamp', async () => 0);
+      t.mock.method(VideoSampleSink.prototype, 'samples', async function* () {});
+      for (const key of ['VideoEncoder', 'AudioEncoder']) {
+        const original = Object.getOwnPropertyDescriptor(globalThis, key);
+        Object.defineProperty(globalThis, key, { configurable: true, value: class {
+          static async isConfigSupported() { return { supported: key === 'VideoEncoder' }; }
+        } });
+        t.after(() => {
+          if (original) Object.defineProperty(globalThis, key, original);
+          else Reflect.deleteProperty(globalThis, key);
+        });
+      }
+
+      const render = renderCleanedTrack({
+        blob: new Blob(['input media is supplied by the test tracks']), label: 'Program', segments,
+        output: { writable: null, complete: async () => ({ savedTo: '' }), discard: async () => {} },
+      });
+      if (mode === 'unsupported decoder') {
+        await assert.rejects(render, /cannot decode the opus audio in Program/);
+      } else if (mode === 'unsupported encoder') {
+        await assert.rejects(render, /no audio encoder for MP4/);
+      } else {
+        const result = await render;
+        assert.equal(result.hasVideo, true);
+        assert.equal(result.hasAudio, false);
+        assert.equal(result.audioCodec, null);
+      }
+    });
+  }
 });
 
 class FakeFile {
