@@ -20,6 +20,7 @@ import { inspectActiveSoakCamera, inspectSoakCameraFile } from "./recording-came
 import { observeCaptureResources } from "./recording-resources.mjs";
 import { startSeatTrace, stopSeatTrace } from "./recording-trace.mjs";
 import { installFrameWitness } from "./recording-frame-witness.mjs";
+import { matchRecordingPrefix, observeSoakInterruption } from "./recording-soak-interruption.mjs";
 
 const requestedSeconds = Number(process.env.SOAK_SECONDS || 1200);
 assert.ok(Number.isFinite(requestedSeconds) && requestedSeconds >= 15, "SOAK_SECONDS must be at least 15 seconds");
@@ -80,6 +81,7 @@ const seatNames = ["Soak Host", "Soak Guest A", "Soak Guest B"];
 const pages = [];
 let harness;
 let progressTimer;
+let captureStarted;
 let seatTraces = null;
 const resultPath = path.join(artifactDir, "result.json");
 
@@ -98,6 +100,50 @@ async function saveResult() {
   const next = resultPath + ".tmp";
   await writeFile(next, JSON.stringify(result, null, 2));
   await rename(next, resultPath);
+}
+
+const take = observeSoakInterruption(async () => {
+  const host = pages[0];
+  await host.waitForFunction(() => {
+    const button = document.querySelector('button[aria-label="Stop recording"]');
+    if (!(button instanceof HTMLButtonElement) || button.disabled || !button.getClientRects().length) return false;
+    button.click();
+    return true;
+  }, undefined, { timeout: 60_000, polling: 500 });
+  clearInterval(progressTimer);
+  result.captureElapsedSeconds = (Date.now() - captureStarted) / 1000;
+  console.log(JSON.stringify({ event: "stopping-recording", elapsedSeconds: result.captureElapsedSeconds }));
+}, fault => {
+  (result.recorderInterruptions ||= []).push(fault);
+  result.errors.push(`${fault.participant} recording: ${fault.message}`);
+  console.error(JSON.stringify({ event: "recorder-interrupted", ...fault }));
+});
+
+async function collectSourceChecksums() {
+  const collected = await Promise.all(pages.map(async (page, index) => {
+    const name = seatNames[index];
+    try {
+      await page.waitForFunction(() => window.__soak.recorders.every(row => row.startRequested === null || (row.stopped !== null && row.flushed)),
+        undefined, { timeout: 120_000, polling: 500 });
+    } catch (error) {
+      result.errors.push(`${name}: original recorders did not finish flushing: ${error.message}`);
+    }
+    return page.evaluate(name => window.__soak.recorders.filter(row => row.chunks > 0)
+      .map(({ id, settings, mimeType, pipeline, cameraSource, usesOwnedCameraFrames, kinds, bytes, chunks, chunkChecksums, aacPrimingEdit, flushed }) => ({
+        name, id, width: settings.find(track => track.kind === 'video')?.width, mimeType, pipeline,
+        cameraSource, usesOwnedCameraFrames, kinds, bytes, chunks, chunkChecksums, aacPrimingEdit, flushed,
+      })), name).catch(error => {
+      result.errors.push(`${name}: could not read original checksums: ${error.message}`);
+      return [];
+    });
+  }));
+  result.sourceChecksums = collected.flat();
+  for (const source of result.sourceChecksums) {
+    if (!source.flushed || source.chunkChecksums.length !== source.chunks || source.chunkChecksums.reduce((total, chunk) => total + chunk.bytes, 0) !== source.bytes) {
+      result.errors.push(`${source.name} recorder ${source.id}: original chunk checksums are incomplete`);
+    }
+  }
+  return result.sourceChecksums;
 }
 
 // Passive observers: preserve original recorder calls, timing and handlers.
@@ -144,7 +190,11 @@ function installObserver({ folder, useVp8Fallback, h264MimeType, programMimeType
     // Marks place recorder calls on the Chromium trace clock (SOAK_TRACE).
     const video = row.settings.find(track => track.kind === "video");
     const markSuffix = `${row.id}:${video ? `${video.width}x${video.height}` : "audio"}`;
-    recorder.addEventListener("error", event => state.errors.push(`Recorder ${row.id}: ${event.error?.message || event.message || "error"}`));
+    recorder.addEventListener("error", event => {
+      const message = `Recorder ${row.id}: ${event.error?.message || event.message || "error"}`;
+      state.errors.push(message);
+      if (row.startRequested !== null) void window.__soakRecorderInterrupted({ recorder: row.id, atMs: performance.now(), message }).catch(() => {});
+    });
     let hashing = Promise.resolve();
     let pendingHashBytes = 0;
     recorder.addEventListener("start", () => { row.started = performance.now(); });
@@ -323,6 +373,7 @@ function installObserver({ folder, useVp8Fallback, h264MimeType, programMimeType
 }
 
 async function instrument(context, name, folder = false) {
+  await context.exposeBinding("__soakRecorderInterrupted", (_source, fault) => take.interrupt({ participant: name, ...fault }));
   if (witnessFrames) await context.addInitScript(installFrameWitness);
   context.on("page", page => page.on("console", message => {
     if (["warning", "error"].includes(message.type()) && /recording|recorder|transfer|storage|folder/i.test(message.text())) {
@@ -362,7 +413,15 @@ async function folderFiles(page, includeParts = false) {
           }
         } else if (!name.endsWith(".crswap")) {
           const file = await handle.getFile();
-          files.push({ path: relative, bytes: file.size, ...(name === "take-manifest.json" ? { manifest: JSON.parse(await file.text()) } : {}) });
+          const entry = { path: relative, bytes: file.size };
+          if (name === "take-manifest.json") {
+            try { entry.manifest = JSON.parse(await file.text()); }
+            catch (error) {
+              if (!includeParts) throw error;
+              entry.manifestError = String(error);
+            }
+          }
+          files.push(entry);
         }
       }
     }
@@ -428,37 +487,54 @@ async function inspectHostFile(page, relative, source) {
   }, { relative, chunks: source.chunkChecksums });
 }
 
-// A folder timeout still fails the rehearsal. Compare complete checkpoint sets
-// with the recorder so a final-file failure can be diagnosed separately from capture.
+// A failed rehearsal can leave finalized files, complete checkpoints, or only
+// a committed prefix. Export the available evidence using the original floor.
 async function inspectUnfinishedTracks(page, entries, sources) {
   const evidence = [];
+  const inspected = new Set(result.tracks.filter(track => track.sha256).map(track => track.path));
   for (const entry of entries) {
-    if (!entry.path.endsWith('.parts') || !entry.bytes || entry.scanError) continue;
-    const candidates = sources.filter(source => source.bytes === entry.bytes);
-    if (!candidates.length) continue;
-    const row = { parts: entry.path, bytes: entry.bytes };
+    const isCheckpoint = entry.path.endsWith('.parts');
+    const mediaPath = isCheckpoint ? entry.path.slice(0, -6) : entry.path;
+    if (entry.bytes === 0 || entry.scanError || inspected.has(mediaPath) || !/\.(mp4|m4a|webm|ogg|wav)$/i.test(mediaPath)) continue;
+    const row = { path: mediaPath, ...(isCheckpoint && { parts: entry.path }), availableBytes: entry.bytes };
     evidence.push(row);
     try {
-      const file = await exportFile(page, 'checkpoints/' + entry.path.slice(0, -6), async relative => {
-        let directory = await (await navigator.storage.getDirectory()).getDirectoryHandle('soak-recording-folder');
-        for (const segment of relative.split('/')) directory = await directory.getDirectoryHandle(segment);
-        const names = [];
-        for await (const name of directory.keys()) if (/^\d{6}\.part$/.test(name)) names.push(name);
-        const parts = [];
-        for (const [i, name] of names.sort().entries()) {
-          if (Number(name.slice(0, 6)) !== i + 1) throw new Error('A checkpoint is missing.');
-          parts.push(await (await directory.getFileHandle(name)).getFile());
-        }
-        return URL.createObjectURL(new Blob(parts));
-      }, entry.path);
-      for (const source of candidates) {
-        const sha256 = await verifyRecordingChunks(createReadStream(file), source.chunkChecksums);
-        if (!sha256) continue;
-        Object.assign(row, { file, sha256, participant: source.name, recorder: source.id });
-        row.metrics = await probeRecording(file, { minimumSeconds: requestedSeconds, maxEndpointOffsetMs: 40 });
-        break;
+      if (browserLocal) {
+        row.file = await exportBrowserLocalFile(pages[seatNames.indexOf(entry.participantName)], entry);
+      } else if (isCheckpoint) {
+        row.file = await exportFile(page, 'checkpoints/' + mediaPath, async relative => {
+          let directory = await (await navigator.storage.getDirectory()).getDirectoryHandle('soak-recording-folder');
+          for (const segment of relative.split('/')) directory = await directory.getDirectoryHandle(segment);
+          const names = [];
+          for await (const name of directory.keys()) if (/^\d{6}\.part$/.test(name)) names.push(name);
+          const parts = [];
+          for (const [i, name] of names.sort().entries()) {
+            if (Number(name.slice(0, 6)) !== i + 1) break;
+            const part = await (await directory.getFileHandle(name)).getFile();
+            if (!part.size) break;
+            parts.push(part);
+          }
+          return URL.createObjectURL(new Blob(parts));
+        }, entry.path);
+      } else {
+        row.file = await exportFolderFile(page, mediaPath);
       }
-      if (!row.sha256) row.error = 'Checkpoint bytes differ from the recorder.';
+      row.bytes = (await stat(row.file)).size;
+      if (isCheckpoint && row.bytes < entry.bytes) row.checkpointError = 'A part is missing. Only the contiguous prefix was exported.';
+      const directory = mediaPath.split('/').at(-2);
+      const participant = entry.participantName || (directory === 'Program' ? seatNames[0] : directory);
+      const kind = entry.kind || (directory === 'Program' ? 'program' : / ISO\./i.test(mediaPath) ? 'iso' : 'audio');
+      const candidates = sources.filter(source => source.name === participant && (
+        kind === 'program' ? source.width === 1920 : kind === 'iso' ? source.width === 1280 : !source.kinds.includes('video')
+      ));
+      const match = await matchRecordingPrefix(row.file, row.bytes, candidates);
+      if (match) {
+        Object.assign(row, match);
+        if (match.verifiedBytes === row.bytes) row.sha256 = match.prefixSha256;
+      } else {
+        row.checksumError = 'No whole original recorder chunks could be verified.';
+      }
+      row.metrics = await probeRecording(row.file, { minimumSeconds: requestedSeconds, maxEndpointOffsetMs: 40 });
     } catch (error) {
       row.error = error.message;
       if (error.packetMetrics) row.metrics = error.packetMetrics;
@@ -467,20 +543,20 @@ async function inspectUnfinishedTracks(page, entries, sources) {
   return evidence;
 }
 
-async function browserLocalTracks() {
-  const bySeat = await Promise.all(pages.map((page, index) => eventually(() => page.evaluate(async count => {
+async function browserLocalTracks(includePartial = false) {
+  const bySeat = await Promise.all(pages.map((page, index) => eventually(() => page.evaluate(async ({ count, includePartial }) => {
     let recovery;
     try { recovery = await (await navigator.storage.getDirectory()).getDirectoryHandle("studio-recording-recovery"); }
-    catch (error) { if (error.name === "NotFoundError") return null; throw error; }
+    catch (error) { if (error.name === "NotFoundError") return includePartial ? [] : null; throw error; }
     const tracks = [];
     for await (const [id, directory] of recovery.entries()) {
       if (directory.kind !== "directory" || !/^take-[a-zA-Z0-9_-]+$/.test(id)) continue;
       const manifest = await directory.getFileHandle("recording.json");
       const { complete, kind, label, mimeType } = JSON.parse(await (await manifest.getFile()).text());
-      if (complete) tracks.push({ id, kind, label, mimeType });
+      if (complete || includePartial) tracks.push({ id, kind, label, mimeType });
     }
-    return tracks.length >= count ? tracks : null;
-  }, index === 0 ? 3 : 2), {
+    return includePartial || tracks.length >= count ? tracks : null;
+  }, { count: index === 0 ? 3 : 2, includePartial }), {
     timeout: 180_000, interval: 1000, message: `${seatNames[index]} finished its browser-local originals`,
   })));
   return bySeat.flatMap((tracks, index) => tracks.map(track => ({
@@ -538,6 +614,7 @@ try {
   }
   await host.getByRole("button", { name: "Close recordings", exact: true }).click();
   if (traceSeats) seatTraces = await Promise.all(pages.map(async (page, index) => ({ cdp: await startSeatTrace(page), participant: seatNames[index] })));
+  captureStarted = Date.now();
   await host.getByRole("button", { name: "Start recording", exact: true }).click();
   await host.getByRole("button", { name: "Stop recording", exact: true }).waitFor();
   // Readiness waits poll on a timer, not requestAnimationFrame: a GPU-less CI
@@ -545,7 +622,7 @@ try {
   // periods, which starved rAF-polled checks (and Playwright click actionability)
   // while its recorders and JavaScript kept running. Assertions are unchanged.
   await Promise.all(pages.map(page => page.waitForFunction(() => window.__soak.recorders.filter(row => row.started !== null && row.stopped === null).length >= 2, undefined, { timeout: 60_000, polling: 500 })));
-  const captureStarted = Date.now();
+  if (!result.recorderInterruptions) captureStarted = Date.now();
   progressTimer = setInterval(() => console.log(JSON.stringify({ event: "recording-progress", elapsedSeconds: Math.round((Date.now() - captureStarted) / 1000), requestedSeconds })), 30_000);
   console.log(JSON.stringify({ event: "recording-started", qualification, captureDestination: result.captureDestination, requestedSeconds, artifactDir }));
 
@@ -661,35 +738,20 @@ try {
     result.meshProbe = { mode: meshProbe, seats };
     await saveResult();
   }
-  // This wait is the duration under test, not a sleep used to conceal readiness.
-  await Promise.all(pages.map(page => page.waitForFunction(seconds => {
-    const active = window.__soak.recorders.filter(row => row.started !== null && row.stopped === null);
+  // A genuine recorder error requests Stop independently, without waiting for
+  // the other seats to reach a duration the failed seat can no longer reach.
+  await take.waitForDuration(Promise.all(pages.map(page => page.waitForFunction(seconds => {
+    const started = window.__soak.recorders.filter(row => row.started !== null);
+    // Release the other Playwright polls during finalization after an error.
+    if (started.length && started.every(row => row.stopRequested !== null || row.stopped !== null)) return true;
+    const active = started.filter(row => row.stopped === null);
     return active.length >= 2 && active.every(row => performance.now() - row.started >= seconds * 1000);
-  }, requestedSeconds + 0.5, { timeout: (requestedSeconds + 120) * 1000, polling: 500 })));
-  result.captureElapsedSeconds = (Date.now() - captureStarted) / 1000;
-  console.log(JSON.stringify({ event: "stopping-recording", elapsedSeconds: result.captureElapsedSeconds }));
+  }, requestedSeconds + 0.5, { timeout: (requestedSeconds + 120) * 1000, polling: 500 }))));
+  await take.stop();
   await saveResult();
-  // Poll on the same timer as recorder readiness. On a saturated host, a
-  // visibility wait can stall even while the toolbar and capture stay active.
-  await host.waitForFunction(() => {
-    const button = document.querySelector('button[aria-label="Stop recording"]');
-    if (!(button instanceof HTMLButtonElement) || button.disabled || !button.getClientRects().length) return false;
-    button.click();
-    return true;
-  }, undefined, { timeout: 60_000, polling: 500 });
-  clearInterval(progressTimer);
   console.log(JSON.stringify({ event: "waiting-for-source-checksums" }));
-  await Promise.all(pages.map(page => page.waitForFunction(() => window.__soak.recorders.every(row => row.started === null || (row.stopped !== null && row.flushed)), undefined, { timeout: 120_000, polling: 500 })));
+  const sourceCaptures = await collectSourceChecksums();
   await finishSeatTraces();
-  const sourceCaptures = (await Promise.all(pages.map((page, index) => page.evaluate(name =>
-    window.__soak.recorders.filter(row => row.chunks > 0).map(({ id, mimeType, pipeline, cameraSource, usesOwnedCameraFrames, kinds, bytes, chunks, chunkChecksums, aacPrimingEdit }) => ({
-      name, id, mimeType, pipeline, cameraSource, usesOwnedCameraFrames, kinds, bytes, chunks, chunkChecksums, aacPrimingEdit,
-    })), seatNames[index])))).flat();
-  for (const source of sourceCaptures) {
-    assert.equal(source.chunkChecksums.length, source.chunks, `${source.name} recorder ${source.id}: every chunk was hashed`);
-    assert.equal(source.chunkChecksums.reduce((total, chunk) => total + chunk.bytes, 0), source.bytes);
-  }
-  result.sourceChecksums = sourceCaptures;
   await saveResult();
   console.log(JSON.stringify({ event: "source-checksums-ready", recorders: sourceCaptures.map(({ name, id, bytes, chunks }) => ({ name, id, bytes, chunks })) }));
   let tracks;
@@ -742,7 +804,10 @@ try {
     assert.ok(diagnostics[0].channels.filter(row => row.label === "rec-transfer").reduce((sum, row) => sum + row.receivedBytes, 0) > 1_000_000, "host received recording bytes through real RTC data channels");
   }
   for (const { participant, errors } of diagnostics) {
-    result.errors.push(...errors.map(error => `${participant} recording: ${error}`));
+    for (const error of errors) {
+      const message = `${participant} recording: ${error}`;
+      if (!result.errors.includes(message)) result.errors.push(message);
+    }
   }
   console.log(JSON.stringify({ event: "checking-recorded-packets", tracks: tracks.length }));
   for (const track of tracks) {
@@ -837,8 +902,16 @@ try {
   process.exitCode = 1;
   await finishSeatTraces().catch(() => {});
   await saveResult();
+  if (result.recorderInterruptions && !result.sourceChecksums) {
+    // A recorder may fail during the initial live-fragment or reconnect
+    // checks. Its error binding already requested the same real host Stop.
+    await take.stop().catch(failure => result.errors.push(`Host Stop failed: ${failure.message}`));
+    await collectSourceChecksums();
+    await saveResult();
+  }
   if (!browserLocal && pages[0]) result.failureFolder = await folderFiles(pages[0], true).catch(failure => ({ error: String(failure) }));
-  if (Array.isArray(result.failureFolder) && result.sourceChecksums?.length) {
+  if (browserLocal && result.recorderInterruptions) result.failureFolder = await browserLocalTracks(true).catch(failure => ({ error: String(failure) }));
+  if (Array.isArray(result.failureFolder) && result.sourceChecksums) {
     result.unfinishedTrackEvidence = await inspectUnfinishedTracks(pages[0], result.failureFolder, result.sourceChecksums);
   }
   result.failureDiagnostics = await Promise.all(pages.map((page, index) => page.evaluate(participant => ({
