@@ -99,6 +99,19 @@ that the audio drops out during mute and both tracks omit the paused cue.
 The original source times, straight-through control, both saved recordings
 and cue results are saved under `E2E_ARTIFACT_DIR`.
 
+Set `CUE_SPAN_SECONDS=180` to measure seven cues distributed over three minutes.
+Whole spans from 120 to 240 seconds are supported. With `CUE_CHECK_CONTROLS=1`,
+five audible cues remain for sync comparisons. The report lists the signed
+flash-to-tone offset in the source, program and isolated camera for each cue.
+The longer check also requires each source flash and tone block to reach its
+generator within one camera-frame interval. To exercise the H.264/Opus candidate,
+use the corresponding local build:
+
+```sh
+CUE_SPAN_SECONDS=180 CUE_CHECK_CONTROLS=1 VITE_RECORDING_ENCODER=webcodecs-h264-opus \
+  node e2e/recording-paced-cues.mjs
+```
+
 To qualify a fragmented MP4 with H.264 video and Opus audio, use
 `VITE_RECORDING_ENCODER=webcodecs-h264-opus` for the client build and soak.
 This profile draws each fresh camera frame onto a recording canvas, uses the device microphone

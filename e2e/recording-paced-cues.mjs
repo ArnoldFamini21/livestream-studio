@@ -2,14 +2,17 @@
 import assert from 'node:assert/strict';
 import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { analyzeRecordingCues, inspectCueAgreement, readRecordingCues } from './recording-cues.mjs';
+import { analyzeRecordingCues, cueSourceOnTime, inspectCueAgreement, readRecordingCues, recordingCuePlan } from './recording-cues.mjs';
 import { createStudio, eventually, startHarness } from './harness.mjs';
 
+const checkControls = process.env.CUE_CHECK_CONTROLS === '1';
+const plan = recordingCuePlan(checkControls, process.env.CUE_SPAN_SECONDS);
+const cueTimeout = plan.wide ? 20_000 + Math.ceil(plan.frames.at(-1) * 1000 / plan.fps) : 20_000;
 const harness = await startHarness();
 const streamingOpus = process.env.VITE_RECORDING_ENCODER === 'webcodecs-h264-opus';
 const report = { passed: false, profile: streamingOpus ? 'webcodecs-h264-opus' : 'paced-h264' };
 
-function installCueSource({ checkControls }) {
+function installCueSource({ fps, frames, wide }) {
   if (!/^https?:$/.test(location.protocol)) return;
   sessionStorage.setItem('preferredVideoQuality', '720p');
   const NativeRecorder = window.MediaRecorder;
@@ -32,10 +35,10 @@ function installCueSource({ checkControls }) {
     const black = swatch(16);
     const white = swatch(235);
     const delivered = [];
+    const deliveredAudio = [];
     const stream = new MediaStream([camera, mic]);
     const origin = Math.round(performance.now() * 1000);
     // This common NTSC cadence is also reported by physical cameras.
-    const fps = 30000 / 1001;
     let cueTimes = [];
     let videoFrames = 0;
     let audioBlocks = 0;
@@ -52,18 +55,23 @@ function installCueSource({ checkControls }) {
       const on = isCue(t);
       const frame = new VideoFrame(on ? white : black, { format: 'I420', codedWidth: width, codedHeight: height,
         timestamp, duration: Math.round(1e6 / fps) });
-      if (on && !wasWhite) {
+      const onset = on && !wasWhite;
+      if (onset) {
         flashes.push(frame.timestamp / 1e6);
         delivered.push({ lateMs: performance.now() - timestamp / 1000 });
       }
       wasWhite = on;
-      try { await videoWriter.write(frame); } finally { frame.close(); }
+      try {
+        await videoWriter.write(frame);
+        if (wide && onset) delivered.at(-1).writtenLateMs = performance.now() - timestamp / 1000;
+      } finally { frame.close(); }
     };
     const makeAudio = async () => {
       const t = audioBlocks++ / 100;
       const timestamp = origin + Math.round(t * 1e6);
       const cueBlock = cueTimes.some(start => t < start + 0.23 && t + 0.01 > start);
       if (!cueBlock) wasLoud = false;
+      const previousPulseCount = pulses.length;
       const samples = cueBlock ? silence.map((_, i) => {
         const sampleTime = t + i / 48000;
         const on = isCue(sampleTime);
@@ -72,7 +80,12 @@ function installCueSource({ checkControls }) {
         return on ? 0.65 * Math.sin(2 * Math.PI * (i + 1) / 48) : 0;
       }) : silence;
       const block = new AudioData({ format: 'f32', sampleRate: 48000, numberOfFrames: 480, numberOfChannels: 1, timestamp, data: samples });
-      try { await audioWriter.write(block); } finally { block.close(); }
+      try {
+        await audioWriter.write(block);
+        // The block is handed off at its first sample, including for a tone
+        // that begins partway through the ten-millisecond block.
+        if (wide && pulses.length > previousPulseCount) deliveredAudio.push({ writtenLateMs: performance.now() - timestamp / 1000 });
+      } finally { block.close(); }
     };
     const pump = async () => {
       const due = sourceSeconds();
@@ -94,10 +107,10 @@ function installCueSource({ checkControls }) {
       recorder.start(1000);
       await new Promise(resolve => recorder.addEventListener('start', resolve, { once: true }));
       const firstFrame = Math.ceil((sourceSeconds() + 1) * fps);
-      cueTimes = (checkControls ? [0, 90, 180, 270, 360] : [0, 90, 180]).map(frames => (firstFrame + frames) / fps);
+      cueTimes = frames.map(offset => (firstFrame + offset) / fps);
       state.after = (index, seconds) => sourceSeconds() >= cueTimes[index] + seconds;
       state.cuesComplete = () => Math.min(audioBlocks / 100, videoFrames / fps) > cueTimes.at(-1) + 1;
-      state.written = () => ({ flashes, pulses, cueTimes, delivered, error: state.error });
+      state.written = () => ({ flashes, pulses, cueTimes, delivered, ...(wide ? { deliveredAudio } : {}), error: state.error });
     };
     return stream;
   }
@@ -173,8 +186,7 @@ async function exportRecording(page, kind) {
 
 try {
   const context = await harness.browser('paced-cue-host');
-  const checkControls = process.env.CUE_CHECK_CONTROLS === '1';
-  await context.addInitScript(installCueSource, { checkControls });
+  await context.addInitScript(installCueSource, plan);
   const { page } = await createStudio(context, { url: harness.url, name: 'Recording cue test', hostName: 'Cue host' });
   await page.getByRole('button', { name: 'Start recording', exact: true }).click();
   await page.getByRole('button', { name: 'Stop recording', exact: true }).waitFor();
@@ -192,7 +204,7 @@ try {
   }
   await page.evaluate(() => window.__cueSource.startCues());
   if (checkControls) {
-    const after = (index, seconds) => page.waitForFunction(([i, s]) => window.__cueSource.after(i, s), [index, seconds], { polling: 25 });
+    const after = (index, seconds) => page.waitForFunction(([i, s]) => window.__cueSource.after(i, s), [index, seconds], { polling: 25, timeout: cueTimeout });
     await after(1, -1);
     await page.getByRole('button', { name: 'Mute microphone', exact: true }).click();
     await after(1, 0.7);
@@ -204,11 +216,14 @@ try {
     await page.getByRole('button', { name: 'More tools', exact: true }).click();
     await page.getByRole('button', { name: 'Resume recording', exact: true }).click();
   }
-  await page.waitForFunction(() => window.__cueSource.cuesComplete() || window.__cueSource.error, undefined, { polling: 40, timeout: 20000 });
+  await page.waitForFunction(() => window.__cueSource.cuesComplete() || window.__cueSource.error, undefined, { polling: 40, timeout: cueTimeout });
   const source = await page.evaluate(() => window.__cueSource.written());
   report.generated = source;
+  // Record whether both authored tracks arrived on time even if a later
+  // decode reports a missing cue and the test exits early.
+  report.sourceOnTime = cueSourceOnTime(source, plan);
   assert.ok(!source.error, source.error);
-  const cueCount = checkControls ? 5 : 3;
+  const cueCount = plan.frames.length;
   report.input = inspectCueAgreement(source.flashes, source.pulses, cueCount);
   await page.evaluate(() => window.__cueSource.finishControl());
   await page.getByRole('button', { name: 'Stop recording', exact: true }).click();
@@ -227,14 +242,24 @@ try {
     const { flashes, pulses } = await readRecordingCues(file);
     if (checkControls) {
       (report.muteAndPause ??= {})[kind] = { flashes, pulses };
-      assert.equal(flashes.length, 4, 'The paused flash must be absent and the muted flash visible on ' + kind);
-      assert.equal(pulses.length, 3, 'Both the muted pulse and the paused pulse must be absent on ' + kind);
+      assert.equal(flashes.length, plan.visible.length, 'The paused flash must be absent and the muted flash visible on ' + kind);
+      assert.equal(pulses.length, plan.audible.length, 'Both the muted pulse and the paused pulse must be absent on ' + kind);
     }
-    report[kind] = inspectCueAgreement(checkControls ? [flashes[0], flashes[2], flashes[3]] : flashes, pulses, 3);
+    const audibleFlashes = checkControls ? plan.audible.map(index => flashes[plan.visible.indexOf(index)]) : flashes;
+    report[kind] = inspectCueAgreement(audibleFlashes, pulses, plan.audible.length);
   }
-  // The source clock itself must keep up, otherwise generated PTS can be
-  // correct while the tracks reach the browser several seconds late.
-  report.sourceOnTime = source.delivered.every(cue => Math.abs(cue.lateMs) < 1001 / 30);
+  if (plan.wide) {
+    report.wideSpacedCues = plan.audible.map((sourceIndex, index) => {
+      const origin = report.input.cues[sourceIndex];
+      const saved = kind => {
+        const cue = report[kind].cues[index];
+        return { flashSeconds: cue.flashSeconds, pulseSeconds: cue.pulseSeconds, offsetMs: cue.offsetMs,
+          offsetFromInputMs: cue.offsetMs - origin.offsetMs };
+      };
+      return { sourceCue: sourceIndex + 1, sourceElapsedSeconds: origin.flashSeconds - report.input.cues[0].flashSeconds,
+        sourceOffsetMs: origin.offsetMs, iso: saved('iso'), program: saved('program') };
+    });
+  }
   report.passed = report.sourceOnTime && report.input.passed && report.iso.passed && report.program.passed;
   if (!report.passed) process.exitCode = 1;
 } catch (error) {

@@ -5,6 +5,31 @@ import { pathToFileURL } from 'node:url';
 const ffmpeg = promisify(execFile);
 const MAX_OFFSET_MS = 40;
 
+export function recordingCuePlan(checkControls, requestedSpan) {
+  const fps = 30000 / 1001;
+  const wide = requestedSpan !== undefined;
+  const span = Number(requestedSpan);
+  if (wide && (!Number.isInteger(span) || span < 120 || span > 240)) {
+    throw new Error('CUE_SPAN_SECONDS must be a whole number from 120 through 240.');
+  }
+  const count = wide ? 7 : checkControls ? 5 : 3;
+  const indexes = Array.from({ length: count }, (_, index) => index);
+  return {
+    wide, fps,
+    frames: indexes.map(i => wide ? Math.round(span * fps * i / (count - 1)) : i * 90),
+    visible: indexes.filter(i => !checkControls || i !== 3),
+    audible: indexes.filter(i => !checkControls || (i !== 1 && i !== 3)),
+  };
+}
+
+export function cueSourceOnTime(source, plan) {
+  const oneFrameMs = 1000 / plan.fps;
+  if (!source.delivered.every(cue => Math.abs(cue.lateMs) < oneFrameMs)) return false;
+  if (!plan.wide) return true;
+  return [source.delivered, source.deliveredAudio].every(lane => lane.length === plan.frames.length
+    && lane.every(cue => Math.abs(cue.writtenLateMs) < oneFrameMs));
+}
+
 function finiteNumbers(matches) {
   return Array.from(matches, match => Number(match[1]));
 }
