@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import test, { type TestContext } from 'node:test';
+import { recordingPaintTrack } from '../src/utils/recordingPaintedVideoSource.ts';
 import { getStreamingCaptureEncoder } from '../src/utils/recordingCaptureMetadata.ts';
 import { StreamingWebCodecsRecorder } from '../src/utils/streamingWebCodecsRecorder.ts';
 import { preparePacedCameraInput, preparePacedCameraRecorder } from '../src/utils/pacedCameraRecording.ts';
@@ -190,6 +191,7 @@ test('the flushable camera recorder receives the canvas and device microphone, w
   const f = fixture(t);
   const take = await preparePacedCameraInput(f.stream, async input => {
     assert.equal(input.getVideoTracks()[0], f.output);
+    assert.equal(f.output.requests, 1, 'prime the track before probing the encoder');
     assert.equal(input.getAudioTracks()[0], f.microphone);
     return new MediaRecorder(input);
   }, 'streaming');
@@ -227,10 +229,14 @@ test('when asynchronous encoder preparation fails, only the sampled canvas and i
   assert.equal(f.camera.stops + f.microphone.stops, 0);
 });
 
-test('streaming pause preserves the sample clock while withholding every paused camera picture', async t => {
+test('direct capture notifies real paints, releases paused frames, and primes its native track only once', async t => {
   const f = fixture(t);
   const take = await preparePacedCameraInput(f.stream, async input => new MediaRecorder(input), 'streaming');
   assert.ok(take);
+  const paints: Array<number | string> = [];
+  const registration = recordingPaintTrack(take.recorder.stream.getVideoTracks()[0]);
+  assert.ok(registration);
+  registration.listeners.add(() => paints.push(f.frames.at(-1)!));
   take.recorder.start();
   f.push(200);
   await nextTurn();
@@ -240,9 +246,17 @@ test('streaming pause preserves the sample clock while withholding every paused 
   take.recorder.resume();
   f.push(600);
   await nextTurn();
-  assert.deepEqual(f.frames, [100, 200, 'black', 'black', 'black', 600]);
-  assert.equal(f.output.requests, 6);
-  assert.deepEqual(f.closes, [100, 200, 300, 400, 500, 600]);
+  f.camera.muted = true;
+  f.camera.dispatchEvent(new Event('mute'));
+  f.push(700);
+  await nextTurn();
+  f.camera.muted = false;
+  f.push(800);
+  await nextTurn();
+  assert.deepEqual(f.frames, [100, 200, 'black', 600, 'black', 'black', 800]);
+  assert.deepEqual(paints, [200, 'black', 600, 'black', 'black', 800]);
+  assert.equal(f.output.requests, 1);
+  assert.deepEqual(f.closes, [100, 200, 300, 400, 500, 600, 700, 800]);
   take.recorder.pause();
   f.camera.readyState = 'ended';
   f.camera.dispatchEvent(new Event('ended'));

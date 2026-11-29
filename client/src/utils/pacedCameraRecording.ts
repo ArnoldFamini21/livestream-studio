@@ -35,10 +35,18 @@ function captureCameraFrames(
     output.stop();
     return null;
   }
-  const notifyPaint = directRecording ? registerRecordingPaintTrack(output, canvas) : null;
-  const finishPaint = () => {
+  const notifyPaint = directRecording ? registerRecordingPaintTrack(output, canvas, { stableBetweenPaints: true }) : null;
+  let requestedInitialFrame = false;
+  let canvasIsBlack = false;
+  const finishPaint = (black: boolean) => {
+    canvasIsBlack = black;
     notifyPaint?.();
-    output.requestFrame();
+    // The direct encoder reads the canvas. Prime its private track once so
+    // the encoder probe can read the dimensions. Native capture uses every frame.
+    if (!directRecording || !requestedInitialFrame) {
+      output.requestFrame();
+      requestedInitialFrame = true;
+    }
   };
   let stopped = false;
   let drewFrame = false;
@@ -50,10 +58,11 @@ function captureCameraFrames(
     noFrame = () => reject(new Error('Camera did not deliver a frame'));
   });
   const paintBlack = () => {
-    if (stopped || frameAction() === 'skip') return;
+    const action = frameAction();
+    if (stopped || action === 'skip' || (action === 'black' && canvasIsBlack)) return;
     context.fillStyle = 'black';
     context.fillRect(0, 0, canvas.width, canvas.height);
-    finishPaint();
+    finishPaint(true);
   };
   camera.addEventListener('mute', paintBlack);
   const sourceEnded = () => { void reader.cancel().catch(() => {}); };
@@ -71,7 +80,7 @@ function captureCameraFrames(
           if (action === 'black' || !camera.enabled || camera.muted || camera.readyState !== 'live') paintBlack();
           else {
             context.drawImage(frame, 0, 0, canvas.width, canvas.height);
-            finishPaint();
+            finishPaint(false);
           }
           if (!drewFrame) { drewFrame = true; gotFrame(); }
         } finally { frame.close(); }
@@ -197,9 +206,8 @@ export async function preparePacedCameraInput<T extends CameraRecorder>(
   try {
     capture = captureCameraFrames(camera, canvas, context, recorderKind === 'streaming', () => {
       if (started && recorder?.state === 'inactive') return 'skip';
-      // The streaming sources subtract timestamp deltas while paused. A black
-      // sample for each arriving camera frame advances that clock without
-      // making the paused picture available to the recorder.
+      // Keep the private canvas black through a pause. The direct encoder
+      // measures the cut itself and resumes on the next live paint.
       if (recorder?.state === 'paused') return recorderKind === 'streaming' ? 'black' : 'skip';
       return 'capture';
     }, () => {
