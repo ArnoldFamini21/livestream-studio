@@ -28,6 +28,29 @@ export function observeCaptureResources() {
   // Sample only the live 720p ISO input and use at most one stats request
   // per seat per interval. The track id excludes the separate program canvas.
   const camera = state.cameraFrames;
+  const NativeProcessor = window.MediaStreamTrackProcessor;
+  const processors = new WeakMap();
+  camera.processorCounterSupport = {
+    totalFrames: Boolean(NativeProcessor && "totalFrames" in NativeProcessor.prototype),
+    discardedFrames: Boolean(NativeProcessor && "discardedFrames" in NativeProcessor.prototype),
+  };
+  if (camera.processorCounterSupport.totalFrames || camera.processorCounterSupport.discardedFrames) {
+    let nextId = 0;
+    // Observe processors the product opens. Reading their native counters
+    // neither attaches another sink nor consumes a frame from the reader.
+    window.MediaStreamTrackProcessor = new Proxy(NativeProcessor, {
+      construct(target, args, newTarget) {
+        const processor = Reflect.construct(target, args, newTarget);
+        const track = args[0]?.track;
+        if (track?.kind === "video") {
+          const entries = processors.get(track) ?? [];
+          entries.push({ id: ++nextId, processor, requestedBufferSize: args[0].maxBufferSize });
+          processors.set(track, entries);
+        }
+        return processor;
+      },
+    });
+  }
   const isCameraInput = track => track.kind === "video" && track.width === 1280 && track.height === 720;
   let reading = false;
   setInterval(async () => {
@@ -42,6 +65,16 @@ export function observeCaptureResources() {
     const recordedTrackId = recorder.settings.find(isCameraInput).trackId;
     const trackId = recorder.cameraSource?.trackId ?? recordedTrackId;
     const sample = { requestedAtMs: performance.now(), recorderId: recorder.id, trackId, recordedTrackId, status: "no-sender" };
+    const cameraTrack = soak.recorderTracks?.find(entry => entry.recorderId === recorder.id && entry.track.id === trackId)?.track;
+    sample.processors = (processors.get(cameraTrack) ?? []).map(({ id, processor, requestedBufferSize }) => {
+      const counts = { id, requestedBufferSize };
+      try {
+        const { totalFrames, discardedFrames } = processor;
+        if (Number.isFinite(totalFrames)) counts.totalFrames = totalFrames;
+        if (Number.isFinite(discardedFrames)) counts.discardedFrames = discardedFrames;
+      } catch { counts.unavailable = true; }
+      return counts;
+    });
     reading = true;
     try {
       for (const [peer, peerId] of soak.peers) {
