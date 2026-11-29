@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import test, { type TestContext } from 'node:test';
+import { getStreamingCaptureEncoder } from '../src/utils/recordingCaptureMetadata.ts';
+import { StreamingWebCodecsRecorder } from '../src/utils/streamingWebCodecsRecorder.ts';
 import { preparePacedCameraInput, preparePacedCameraRecorder } from '../src/utils/pacedCameraRecording.ts';
 
 class Track extends EventTarget {
@@ -197,6 +199,23 @@ test('the flushable camera recorder receives the canvas and device microphone, w
   take.cleanup();
   assert.equal(f.output.stops, 1);
   assert.equal(f.camera.stops + f.microphone.stops, 0);
+});
+
+test('identifies a paced H.264/Opus camera in the take metadata, including when its native fallback also produces MP4', async t => {
+  const f = fixture(t);
+  const take = await preparePacedCameraInput(f.stream, input => new StreamingWebCodecsRecorder(
+    input, input.getVideoTracks()[0], input.getAudioTracks()[0],
+    { profile: 'h264-opus', videoBitsPerSecond: 5_000_000, audioBitsPerSecond: 256_000 },
+    {} as typeof import('mediabunny'),
+  ), 'streaming');
+  assert.ok(take);
+  try {
+    const native = new MediaRecorder(f.stream);
+    Object.defineProperty(native, 'mimeType', { value: take.recorder.mimeType });
+    assert.equal(take.recorder.mimeType, 'video/mp4;codecs=avc1,opus');
+    assert.deepEqual(getStreamingCaptureEncoder(take.recorder), { pipeline: 'webcodecs', container: 'mp4', codec: 'h264' });
+    assert.equal(getStreamingCaptureEncoder(native), undefined);
+  } finally { take.cleanup(); }
 });
 
 test('when asynchronous encoder preparation fails, only the sampled canvas and its reader are closed', async t => {

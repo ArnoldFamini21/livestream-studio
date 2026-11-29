@@ -18,6 +18,7 @@ import type { TransferSourceTrack } from '../utils/recordingTransferSession.ts';
 import {
   createRecordingCaptureMetadata,
   finalizeRecordingCaptureMetadata,
+  getStreamingCaptureEncoder,
   type RecordingCaptureEncoderMetadata,
   type RecordingCaptureMetadata,
 } from '../utils/recordingCaptureMetadata.ts';
@@ -210,11 +211,13 @@ export function useLocalRecording(roomName = 'Studio') {
   };
 
   const getEncoderMetadataForSource = (
-    stream: MediaStream,
-    mimeType: string,
+    recorder: PrimaryRecordingRecorder,
     bitsPerSecond: number,
     webCodecsSidecarActive = false
   ): RecordingCaptureEncoderMetadata => {
+    const streamingEncoder = getStreamingCaptureEncoder(recorder);
+    if (streamingEncoder) return streamingEncoder;
+    const { stream, mimeType } = recorder;
     const hasVideo = stream.getVideoTracks().some((track) => track.readyState === 'live');
     const normalizedMimeType = mimeType.toLowerCase();
     const container = normalizedMimeType.includes('ogg')
@@ -325,8 +328,7 @@ export function useLocalRecording(roomName = 'Studio') {
       trackRecorder.capture = {
         ...trackRecorder.capture,
         encoder: getEncoderMetadataForSource(
-          new MediaStream(trackRecorder.recorder.stream.getTracks()),
-          trackRecorder.recorder.mimeType,
+          trackRecorder.recorder,
           trackRecorder.capture.requestedBitsPerSecond || 0,
           true
         ),
@@ -493,11 +495,7 @@ export function useLocalRecording(roomName = 'Studio') {
       startedAt: new Date().toISOString(),
       encoder: wav
         ? { pipeline: 'media-recorder', container: 'browser', codec: `pcm_s${wav.format.bitsPerSample}le`, fallbackReason: 'Lossless 48 kHz PCM captured with an AudioWorklet.' }
-        : streamingRecorder
-          ? streamingRecorder.mimeType.startsWith('video/mp4')
-            ? { pipeline: 'webcodecs', container: 'mp4', codec: 'h264' }
-            : { pipeline: 'webcodecs', container: 'webm', codec: 'vp9' }
-          : getEncoderMetadataForSource(stream, mimeType, bitsPerSecond),
+        : getEncoderMetadataForSource(recorder, bitsPerSecond),
     });
 
     recorder.ondataavailable = (event) => chunkStore.append(event.data);
