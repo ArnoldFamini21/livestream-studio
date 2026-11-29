@@ -369,6 +369,30 @@ describe('folder track store', () => {
     assert.ok(!root.list().some(path => path.endsWith('/Host audio.wav')));
   });
 
+  it('refuses a damaged recovery download while preserving the verified checkpoints', async (t) => {
+    const root = new MemoryDirectoryHandle('SSD', { failWrite: name => name === 'Host audio.wav' });
+    const take = await openTakeFolder(root, { studioName: 'Studio', startedAt });
+    const factory = createFolderRecordingTrackStoreFactory({ take, participantName: 'Host' });
+    const store = factory({ ...input, mimeType: 'audio/wav' }, () => {});
+    store.append(new Blob(['one-']));
+    await store.flush();
+    store.append(new Blob(['two!']));
+    await store.flush();
+
+    // Simulate a bad read of the composed recovery Blob after the final file
+    // failed. Both individual committed Files still hold the original bytes.
+    const slice = Blob.prototype.slice;
+    t.mock.method(Blob.prototype, 'slice', function (this: Blob, start?: number, end?: number, type?: string) {
+      if (this.type === 'audio/wav' && this.size === 8 && start === 0 && end === 4) return new Blob(['bad!']);
+      return slice.call(this, start, end, type);
+    });
+    await assert.rejects(store.finish(), /Unable to verify the recovery data/);
+    const checkpoints = root.list().filter(name => name.endsWith('.part'));
+    assert.equal(checkpoints.length, 2);
+    assert.equal(await (await root.readFile(checkpoints[0])).text(), 'one-');
+    assert.equal(await (await root.readFile(checkpoints[1])).text(), 'two!');
+  });
+
   it('continues in browser storage when the drive stops accepting writes, keeping every byte in order', async () => {
     let failing = false;
     const root = new MemoryDirectoryHandle('SSD', { failWrite: () => failing });
