@@ -1,5 +1,6 @@
 import type { MediaStreamAudioTrackSource, MediaStreamVideoTrackSource, Output, VideoEncodingConfig } from 'mediabunny';
 import { createRecordingOwnedVideoSource } from './recordingOwnedVideoSource.ts';
+import { recordingPaintTrack, createRecordingPaintedVideoSource } from './recordingPaintedVideoSource.ts';
 import { warmRecordingH264Encoder } from './warmRecordingH264Encoder.ts';
 
 type Mediabunny = typeof import('mediabunny');
@@ -46,6 +47,12 @@ export async function prepareStreamingWebCodecsRecorder(
     if (!width || !height) return null;
     const profile = ENCODER_PROFILES[options.profile ?? 'vp9'];
     if (!profile) return null;
+    const paint = options.profile === 'h264-opus' ? recordingPaintTrack(video) : undefined;
+    if (paint) {
+      // Check actual canvas read permission and browser support before the
+      // caller commits to this profile. Its normal recorder can still open.
+      new VideoFrame(paint.canvas, { timestamp: 0 }).close();
+    }
     const library = await import('mediabunny');
     // A manually driven canvas reports zero even though it delivers real frames.
     const probeFrameRate = options.profile === 'h264-opus' && frameRate === 0 ? undefined : frameRate;
@@ -67,6 +74,7 @@ export async function prepareStreamingWebCodecsRecorder(
 export class StreamingWebCodecsRecorder extends EventTarget {
   readonly mimeType: string;
   readonly usesOwnedCameraFrames: boolean;
+  readonly usesPaintedVideoFrames: boolean;
   private readonly profile: (typeof ENCODER_PROFILES)[StreamingWebCodecsRecorderProfile];
   state: RecordingState = 'inactive';
   onstart: ((event: Event) => void) | null = null;
@@ -75,8 +83,13 @@ export class StreamingWebCodecsRecorder extends EventTarget {
   onerror: ((event: ErrorEvent) => void) | null = null;
 
   private output: Output | null = null;
-  private video: MediaStreamVideoTrackSource | ReturnType<typeof createRecordingOwnedVideoSource> | null = null;
+  private video: MediaStreamVideoTrackSource | ReturnType<typeof createRecordingOwnedVideoSource> | ReturnType<typeof createRecordingPaintedVideoSource> | null = null;
   private ownedVideo: ReturnType<typeof createRecordingOwnedVideoSource> | null = null;
+  private paintedVideo: ReturnType<typeof createRecordingPaintedVideoSource> | null = null;
+  private encodedPaints = 0;
+  get paintedVideoStats() {
+    return this.paintedVideo ? { ...this.paintedVideo.stats(), encodedFrames: this.encodedPaints } : null;
+  }
   private audio: MediaStreamAudioTrackSource | null = null;
   private starting: Promise<void> | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
@@ -96,7 +109,8 @@ export class StreamingWebCodecsRecorder extends EventTarget {
     super();
     this.profile = ENCODER_PROFILES[options.profile ?? 'vp9'];
     this.mimeType = this.profile.mimeType;
-    this.usesOwnedCameraFrames = options.copyCameraFrames === true;
+    this.usesPaintedVideoFrames = options.profile === 'h264-opus' && Boolean(recordingPaintTrack(videoTrack));
+    this.usesOwnedCameraFrames = !this.usesPaintedVideoFrames && options.copyCameraFrames === true;
     this.addEventListener('start', (event) => this.onstart?.(event));
     this.addEventListener('dataavailable', (event) => this.ondataavailable?.(event as BlobEvent));
     this.addEventListener('stop', (event) => this.onstop?.(event));
@@ -121,12 +135,17 @@ export class StreamingWebCodecsRecorder extends EventTarget {
       hardwareAcceleration: this.profile.hardwareAcceleration,
       bitrate: this.options.videoBitsPerSecond,
       keyFrameInterval: 1,
-      onEncodedPacket: (packet) => this.notePacket('video', packet),
+      onEncodedPacket: (packet) => {
+        if (this.usesPaintedVideoFrames) this.encodedPaints++;
+        this.notePacket('video', packet);
+      },
     };
     const ownedVideo = this.usesOwnedCameraFrames
       ? createRecordingOwnedVideoSource(this.videoTrack, { ...videoConfig, latencyMode: 'realtime' }, this.library)
       : null;
-    const video = ownedVideo ?? new MediaStreamVideoTrackSource(this.videoTrack, videoConfig, { frameRate: null });
+    const paint = this.usesPaintedVideoFrames && recordingPaintTrack(this.videoTrack);
+    const paintedVideo = paint ? createRecordingPaintedVideoSource(paint, videoConfig, this.library) : null;
+    const video = paintedVideo ?? ownedVideo ?? new MediaStreamVideoTrackSource(this.videoTrack, videoConfig, { frameRate: null });
     const audio = new MediaStreamAudioTrackSource(this.audioTrack, {
       codec: this.profile.audio,
       bitrate: this.options.audioBitsPerSecond,
@@ -137,21 +156,22 @@ export class StreamingWebCodecsRecorder extends EventTarget {
     this.output = output;
     this.video = video;
     this.ownedVideo = ownedVideo;
+    this.paintedVideo = paintedVideo;
     this.audio = audio;
     this.state = 'recording';
     void video.errorPromise.catch((error) => this.fail(error));
     void audio.errorPromise.catch((error) => this.fail(error));
     this.starting = output.start();
+    // Use the same monotonic origin as the live MediaStream audio source.
+    const mapFirstTimestamp = (receivedAt: number) => {
+      const timeline = output as Output & { _firstMediaStreamTimestamp?: number | null };
+      timeline._firstMediaStreamTimestamp ??= receivedAt;
+      return receivedAt - timeline._firstMediaStreamTimestamp;
+    };
+    paintedVideo?.start(mapFirstTimestamp, this.starting);
     if (ownedVideo) {
       this.starting = this.starting.then(() => {
-        if (this.state === 'inactive') return;
-        // Match Mediabunny's synced-zero clock for the live audio source. The
-        // camera copy only shifts the first timestamp and preserves raw intervals.
-        ownedVideo.start(receivedAt => {
-          const timeline = output as Output & { _firstMediaStreamTimestamp?: number | null };
-          timeline._firstMediaStreamTimestamp ??= receivedAt;
-          return receivedAt - timeline._firstMediaStreamTimestamp;
-        });
+        if (this.state !== 'inactive') ownedVideo.start(mapFirstTimestamp);
       });
     }
     void this.starting.then(() => {
@@ -239,14 +259,19 @@ export class StreamingWebCodecsRecorder extends EventTarget {
   private async finish(): Promise<void> {
     try {
       await this.starting;
+      if (this.paintedVideo) await this.paintedVideo.stop();
       if (this.ownedVideo) await this.ownedVideo.stop();
       await this.output?.finalize();
+      this.paintedVideo?.verifyEncoded(this.encodedPaints);
     } catch (error) {
       this.fail(error);
       if (this.output?.state === 'started') await this.output.cancel().catch(() => {});
     } finally {
       if (this.timer !== null) clearInterval(this.timer);
       this.timer = null;
+      // A failed muxer startup can skip the normal drain above. Release any
+      // snapshots captured in the same turn as start().
+      if (this.paintedVideo) await this.paintedVideo.stop();
       this.audioTrack.removeEventListener('ended', this.onInputEnded);
       this.videoTrack.removeEventListener('ended', this.onInputEnded);
       this.flushBatch();

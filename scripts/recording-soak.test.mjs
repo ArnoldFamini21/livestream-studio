@@ -50,6 +50,14 @@ test("recording soak rejects packet gaps above one second", () => {
   });
 });
 
+test("recording soak detects a stalled final picture even if audio ends with it", () => {
+  const probe = fixture();
+  probe.packets[4].duration_time = "1.5";
+  probe.packets.push({ stream_index: 1, pts_time: "2.7", duration_time: "0.01" },
+    { stream_index: 1, pts_time: "3.47", duration_time: "0.01" });
+  assert.throws(() => inspectPacketTimeline(probe), /held its final picture for 1.500s/);
+});
+
 test("recording soak fails at forty milliseconds of A/V drift", () => {
   assert.throws(() => inspectPacketTimeline(fixture({ audioEnd: 2.04 })), /media-clock drift/);
   assert.throws(() => inspectPacketTimeline(fixture({ audioEnd: 2.03 })), /media-clock drift/);

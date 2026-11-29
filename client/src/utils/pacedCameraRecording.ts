@@ -1,4 +1,5 @@
 import { correctNativeAacPriming, prewarmNativeAacPriming } from './nativeAacRecording.ts';
+import { registerRecordingPaintTrack } from './recordingPaintedVideoSource.ts';
 import { createFrameTicker, type FrameTicker } from './frameTicker.ts';
 import { getOriginalRecordingMicrophone } from './audioEnhancement.ts';
 import { selectProgramHardwareMimeType } from './programHardwareRecording.ts';
@@ -18,7 +19,7 @@ interface FrameProcessor {
  * queue and releases the camera buffer before asking for the next one. */
 function captureCameraFrames(
   camera: MediaStreamTrack, canvas: HTMLCanvasElement, context: CanvasRenderingContext2D,
-  frameAction: () => 'capture' | 'black' | 'skip', onEnded: () => void,
+  directRecording: boolean, frameAction: () => 'capture' | 'black' | 'skip', onEnded: () => void,
 ): CameraCapture | null {
   const Processor = (globalThis as typeof globalThis & { MediaStreamTrackProcessor?: FrameProcessor }).MediaStreamTrackProcessor;
   if (!Processor) return null;
@@ -34,6 +35,11 @@ function captureCameraFrames(
     output.stop();
     return null;
   }
+  const notifyPaint = directRecording ? registerRecordingPaintTrack(output, canvas) : null;
+  const finishPaint = () => {
+    notifyPaint?.();
+    output.requestFrame();
+  };
   let stopped = false;
   let drewFrame = false;
   let lastTimestamp = -Infinity;
@@ -47,7 +53,7 @@ function captureCameraFrames(
     if (stopped || frameAction() === 'skip') return;
     context.fillStyle = 'black';
     context.fillRect(0, 0, canvas.width, canvas.height);
-    output.requestFrame();
+    finishPaint();
   };
   camera.addEventListener('mute', paintBlack);
   const sourceEnded = () => { void reader.cancel().catch(() => {}); };
@@ -65,7 +71,7 @@ function captureCameraFrames(
           if (action === 'black' || !camera.enabled || camera.muted || camera.readyState !== 'live') paintBlack();
           else {
             context.drawImage(frame, 0, 0, canvas.width, canvas.height);
-            output.requestFrame();
+            finishPaint();
           }
           if (!drewFrame) { drewFrame = true; gotFrame(); }
         } finally { frame.close(); }
@@ -189,7 +195,7 @@ export async function preparePacedCameraInput<T extends CameraRecorder>(
   let started = false;
   let cameraEnded = false;
   try {
-    capture = captureCameraFrames(camera, canvas, context, () => {
+    capture = captureCameraFrames(camera, canvas, context, recorderKind === 'streaming', () => {
       if (started && recorder?.state === 'inactive') return 'skip';
       // The streaming sources subtract timestamp deltas while paused. A black
       // sample for each arriving camera frame advances that clock without

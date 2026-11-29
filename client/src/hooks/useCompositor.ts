@@ -1,4 +1,6 @@
 import { useEffect, useRef, useCallback, useMemo } from 'react';
+import { registerRecordingPaintTrack } from '../utils/recordingPaintedVideoSource.ts';
+import { useFlushableOpusRecording } from '../utils/primaryRecordingRecorder.ts';
 import { drawParticipantCards } from '../utils/compositorParticipantCards.ts';
 import { CHAT_REACTION_EMOJIS, type ActiveMedia, type BroadcastOrientation, type LivePoll, type LogoPlacement, type LogoPosition, type LogoSize, type QAQuestion, type StageBackground } from '@studio/shared';
 import type { BannerData } from '../components/BannerOverlay.tsx';
@@ -1286,6 +1288,7 @@ export function useCompositor({
       .map(widget => [widget.id, createOverlayQrCanvas(widget.url)]),
   ), [widgets]);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const notifyProgramPaint = useRef<(() => void) | null>(null);
   const compositeStreamRef = useRef<MediaStream | null>(null);
   const logoImageRef = useRef<HTMLImageElement | null>(null);
   const backgroundImageRef = useRef<HTMLImageElement | null>(null);
@@ -1366,6 +1369,7 @@ export function useCompositor({
   useEffect(() => () => {
     compositeStreamRef.current?.getTracks().forEach((track) => track.stop());
     compositeStreamRef.current = null;
+    notifyProgramPaint.current = null;
     canvasRef.current = null;
   }, []);
   useEffect(() => {
@@ -1381,6 +1385,8 @@ export function useCompositor({
       // Capture the canvas video stream at 30 fps
       try {
         compositeStreamRef.current = canvas.captureStream(COMPOSITOR_FPS);
+        const programTrack = compositeStreamRef.current.getVideoTracks()[0];
+        if (useFlushableOpusRecording && programTrack) notifyProgramPaint.current = registerRecordingPaintTrack(programTrack, canvas);
       } catch (err) {
         console.warn('captureStream not supported in this environment');
       }
@@ -1406,11 +1412,11 @@ export function useCompositor({
       if (clip && !clip.paused && !clip.ended && canDrawMediaVideo(clip, window.location.href) && clip.readyState >= clip.HAVE_CURRENT_DATA) {
         ctx.fillStyle = '#000';
         ctx.fillRect(0, 0, ctx.canvas.width, ctx.canvas.height);
-        if (drawVideoElementFrame(ctx, clip, 0, 0, ctx.canvas.width, ctx.canvas.height, 'contain')) return;
+        if (drawVideoElementFrame(ctx, clip, 0, 0, ctx.canvas.width, ctx.canvas.height, 'contain')) return true;
       }
       drawStageBackground(ctx, streamScreen.background, backgroundImageRef.current);
       drawStreamScreen(ctx, streamScreen, logoImageRef.current, Date.now());
-      return;
+      return true;
     }
 
     drawStageBackground(ctx, stageBackground, backgroundImageRef.current, backgroundVideo);
@@ -1651,6 +1657,7 @@ export function useCompositor({
         return drawVideoElementFrame(ctx, stinger, 0, 0, ctx.canvas.width, ctx.canvas.height, 'cover');
       });
     }
+    return true;
   }, [containerRef, mediaSourceRef, banners, lowerThirds, timers, tickers, widgets, qrOverlays, activeMedia, activeMediaSlideIndex, highlightedComment, highlightedQA, highlightedPoll, floatingReactions, caption, stageBackground, brandColor, logoPlacement, logoPosition, logoSize, logoOpacity, streamScreen, sceneTransition, brandFontFamily, chatOverlay, widgetCaptureSources]);
 
   // Frames come from a worker timer at the output rate, not requestAnimationFrame,
@@ -1665,7 +1672,9 @@ export function useCompositor({
     // the faces (bounded, so a missing font never holds the program back).
     void loadCanvasFonts().then(() => {
       if (cancelled) return;
-      ticker = createFrameTicker(COMPOSITOR_FPS, () => drawLoopRef.current());
+      ticker = createFrameTicker(COMPOSITOR_FPS, () => {
+        if (drawLoopRef.current()) notifyProgramPaint.current?.();
+      });
     });
     return () => {
       cancelled = true;

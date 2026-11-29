@@ -117,7 +117,7 @@ function installCueSource({ checkControls }) {
     const { width, height, frameRate } = track.getSettings();
     const row = {
       width, height, frameRate, canvas: 'canvas' in track, mimeType: recorder.mimeType, started: false, pipeline,
-      deviceMicrophone: microphoneInputs.has(stream.getAudioTracks()[0]?.id), ownedCameraFrames: recorder.usesOwnedCameraFrames === true,
+      deviceMicrophone: microphoneInputs.has(stream.getAudioTracks()[0]?.id), ownedCameraFrames: recorder.usesOwnedCameraFrames === true, paintedFrames: recorder.usesPaintedVideoFrames === true,
     };
     recorder.addEventListener('studio-recording-camera-source', ({ detail }) => { row.cameraSource = detail.mode; });
     state.recorders.push(row);
@@ -185,7 +185,7 @@ try {
   assert.ok(camera?.deviceMicrophone, 'Expected the 720p isolated camera with the original device microphone.');
   if (streamingOpus) {
     assert.ok(camera.canvas && camera.cameraSource === 'processor' && !camera.ownedCameraFrames, 'The isolated camera must release each source frame to its recording canvas.');
-    assert.ok([camera, programRecorder].every(record => record?.pipeline === 'webcodecs' && /avc1,opus/i.test(record.mimeType)),
+    assert.ok([camera, programRecorder].every(record => record?.pipeline === 'webcodecs' && record.paintedFrames && /avc1,opus/i.test(record.mimeType)),
       'Both saved pictures must come from the Studio H.264/Opus encoder.');
   } else {
     assert.ok(camera.canvas && camera.mimeType.includes('avc3'), 'Expected paced H.264 camera capture.');

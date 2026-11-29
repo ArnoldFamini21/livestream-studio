@@ -172,6 +172,28 @@ queue, and encoded but missing from the file. Every soak also samples
 and discarded). `SOAK_PROGRAM_MIME` overrides only the program recorder's type
 for a short comparison and cannot qualify a release.
 
+To check which pictures survive Stop, build the client with
+`VITE_RECORDING_ENCODER=webcodecs-h264-opus` using the loopback build above. Run:
+
+```sh
+SOAK_FRAME_WITNESS=1 SOAK_SECONDS=35 SOAK_DISTINCT_CAMERAS=1 SOAK_SHARED_BROWSER=1 \
+  SOAK_ARTIFACT_DIR=output/frame-witness VITE_RECORDING_ENCODER=webcodecs-h264-opus \
+  npm run test:recording-soak
+node e2e/recording-frame-witness-report.mjs output/frame-witness/result.json --require-final-pictures
+```
+
+The diagnostic is limited to 120 seconds. It stamps each real camera draw and
+completed program paint with an ID, records the source IDs and paint times at
+each recorder's Stop, and observes the timestamps entering and leaving the video
+encoder. It keeps the ordinary qualification checks active. Once the four
+checksum-verified video files are available, the offline command works even if
+the soak failed a timing check. It uses FFmpeg and FFprobe to read each saved
+frame's ID and writes `frame-witness-report.json` beside the result. The flag
+requires the final saved picture on every track to match the last input paint.
+The report also shows how old each picture was at Stop and the saved video and
+audio endpoints. Camera source timestamps and page-clock paint times have
+different time origins; only intervals within each clock are compared.
+
 The existing CI workflow also has an optional `recording_soak` manual input.
 It runs a 35-second preflight followed by two consecutive 1,200-second takes
 on the same Linux runner. All use real browser capture, native OPFS folder

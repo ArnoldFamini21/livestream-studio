@@ -19,6 +19,7 @@ import { verifyAacPrimingEdit, verifyRecordingChunks } from "./recording-checksu
 import { inspectActiveSoakCamera, inspectSoakCameraFile } from "./recording-camera-fixture.mjs";
 import { observeCaptureResources } from "./recording-resources.mjs";
 import { startSeatTrace, stopSeatTrace } from "./recording-trace.mjs";
+import { installFrameWitness } from "./recording-frame-witness.mjs";
 
 const requestedSeconds = Number(process.env.SOAK_SECONDS || 1200);
 assert.ok(Number.isFinite(requestedSeconds) && requestedSeconds >= 15, "SOAK_SECONDS must be at least 15 seconds");
@@ -54,6 +55,9 @@ const expectProgramHardware = expectPacedCamera || process.env.VITE_RECORDING_EN
 const PROGRAM_HARDWARE_MIME = "video/mp4;codecs=avc3.640028,mp4a.40.2";
 assert.ok(!expectProgramHardware || (!programMimeType && !useVp8Fallback && !useH264Fallback), "The hardware program build requires the product's own MIME selection");
 const expectWebCodecsOpus = process.env.VITE_RECORDING_ENCODER === "webcodecs-h264-opus";
+const witnessFrames = process.env.SOAK_FRAME_WITNESS === "1";
+assert.ok(!witnessFrames || (expectWebCodecsOpus && requestedSeconds <= 120),
+  "SOAK_FRAME_WITNESS requires the H.264/Opus build and a short run of at most 120 seconds");
 const expectWebCodecsH264 = expectWebCodecsOpus || process.env.VITE_RECORDING_ENCODER === "webcodecs-h264";
 const expectOwnedCameraFrames = process.env.VITE_RECORDING_ENCODER === "webcodecs-owned";
 const expectWebCodecs = expectWebCodecsH264 || expectOwnedCameraFrames || process.env.SOAK_EXPECT_WEBCODECS === "1" || process.env.VITE_RECORDING_ENCODER === "webcodecs";
@@ -110,6 +114,7 @@ function installObserver({ folder, useVp8Fallback, h264MimeType, programMimeType
       id: state.recorders.length,
       mimeType: recorder.mimeType,
       pipeline,
+      usesPaintedVideoFrames: recorder.usesPaintedVideoFrames === true,
       usesOwnedCameraFrames: pipeline === "webcodecs" && recorder.usesOwnedCameraFrames === true,
       kinds: tracks.map(track => track.kind),
       settings: tracks.map(track => {
@@ -188,6 +193,7 @@ function installObserver({ folder, useVp8Fallback, h264MimeType, programMimeType
     const observeStop = () => {
       if (nativeChunks.length) state.errors.push(`Recorder ${row.id} ended with ${nativeChunks.length} native chunks undelivered`);
       row.stopped = performance.now();
+      if (recorder.usesPaintedVideoFrames) row.paintedVideoStats = recorder.paintedVideoStats;
       performance.mark(`soak:stopped:${markSuffix}`);
       void hashing.then(() => { row.flushed = true; });
     };
@@ -216,6 +222,7 @@ function installObserver({ folder, useVp8Fallback, h264MimeType, programMimeType
     const stop = recorder.stop;
     recorder.stop = function (...args) {
       row.stopRequested = performance.now();
+      if (window.__frameWitness) row.frameWitness = window.__frameWitness.cut(stream.getVideoTracks()[0]?.id);
       performance.mark(`soak:stop:${markSuffix}`);
       return stop.apply(this, args);
     };
@@ -316,6 +323,7 @@ function installObserver({ folder, useVp8Fallback, h264MimeType, programMimeType
 }
 
 async function instrument(context, name, folder = false) {
+  if (witnessFrames) await context.addInitScript(installFrameWitness);
   context.on("page", page => page.on("console", message => {
     if (["warning", "error"].includes(message.type()) && /recording|recorder|transfer|storage|folder/i.test(message.text())) {
       (result.consoleWarnings ||= []).push({ participant: name, type: message.type(), message: message.text() });
@@ -561,13 +569,14 @@ try {
       const captures = await page.waitForFunction(expectedCount => {
         const video = window.__soak.recorders.filter(row => row.kinds.includes("video") && row.started !== null);
         if (video.length !== expectedCount || video.some(row => row.chunks < 2 || row.stopped !== null)) return null;
-        return video.map(({ mimeType, pipeline, usesOwnedCameraFrames, chunks }) => ({ mimeType, pipeline, usesOwnedCameraFrames, chunks }));
+        return video.map(({ mimeType, pipeline, usesOwnedCameraFrames, usesPaintedVideoFrames, chunks }) => ({ mimeType, pipeline, usesOwnedCameraFrames, usesPaintedVideoFrames, chunks }));
       }, index === 0 ? 2 : 1, { timeout: 15_000, polling: 500 });
       const rows = await captures.jsonValue();
       await captures.dispose();
       return rows.map(row => ({ ...row, participant: seatNames[index] }));
     }))).flat();
     assert.ok(result.liveWebCodecsRecorders.every(row => row.pipeline === "webcodecs"), "The selected cameras and program must use the studio WebCodecs encoder");
+    if (expectWebCodecsOpus) assert.ok(result.liveWebCodecsRecorders.every(row => row.usesPaintedVideoFrames), "All cameras and the program must record their completed paints directly");
     console.log(JSON.stringify({ event: "incremental-webcodecs-video-confirmed", tracks: result.liveWebCodecsRecorders }));
   }
 
@@ -711,6 +720,7 @@ try {
     transferSignals: window.__soak.transferSignals,
     errors: window.__soak.errors,
     resources: window.__captureResources,
+    ...(window.__frameWitness && { frameWitnessEncoders: window.__frameWitness.encoders }),
   }), seatNames[index])));
   result.diagnostics = diagnostics;
   if (expectNativeDrain) {

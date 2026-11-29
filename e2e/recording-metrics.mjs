@@ -47,6 +47,10 @@ export function inspectPacketTimeline(probe, { maxGapSeconds = 1, maxDriftMs = 4
     const tailPacketTimestamps = packets.slice(-6).map(packet => Number(packet.pts_time));
     const packetDuration = Number(lastPacket.duration_time);
     const lastPacketDurationSeconds = Number.isFinite(packetDuration) && packetDuration > 0 ? packetDuration : typicalDuration;
+    // The last displayed frame has no successor to expose a trailing camera outage.
+    if (stream.codec_type === "video" && lastPacketDurationSeconds > maxGapSeconds + 1e-6) {
+      failures.push(`stream ${stream.index} held its final picture for ${lastPacketDurationSeconds.toFixed(3)}s (limit ${maxGapSeconds}s)`);
+    }
     const packetEndSeconds = last + lastPacketDurationSeconds;
     // FFmpeg exposes decoder preroll at negative PTS and marks samples that
     // players discard. Only explicit container/codec metadata changes the bounds.

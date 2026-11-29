@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
+import { registerRecordingPaintTrack } from '../src/utils/recordingPaintedVideoSource.ts';
 import {
   prepareStreamingWebCodecsRecorder,
   StreamingWebCodecsRecorder,
@@ -33,7 +34,9 @@ function provideGlobals(context: TestContext, values: Record<string, unknown>) {
   }
 }
 
-function fixture(context: TestContext, profile?: StreamingWebCodecsRecorderProfile) {
+function fixture(context: TestContext, profile?: StreamingWebCodecsRecorderProfile, direct = false) {
+  let now = 1000;
+  if (direct) context.mock.method(performance, 'now', () => now);
   provideGlobals(context, { BlobEvent: TestBlobEvent, ErrorEvent: TestErrorEvent });
 
   type Packet = { timestamp: number; duration: number; byteLength: number };
@@ -57,6 +60,28 @@ function fixture(context: TestContext, profile?: StreamingWebCodecsRecorderProfi
     resume() { this.paused = false; }
   }
 
+  const canvas = { width: 1280, height: 720, paintId: 0 };
+  let releaseEncoder!: () => void;
+  const encoderGate = new Promise<void>(resolve => { releaseEncoder = resolve; });
+  const encoded: { id: number; ptsMs: number; durationMs: number }[] = [];
+  const closed: number[] = [];
+  let omitNextPacket = false;
+  class FakeSample {
+    readonly id: number;
+    duration = 0;
+    constructor(input: typeof canvas, readonly init: { timestamp: number }) { this.id = input.paintId; }
+    setDuration(seconds: number) { this.duration = seconds; }
+    close() { closed.push(this.id); }
+  }
+  class FakePaintedSource {
+    constructor(readonly options: TrackSourceOptions) {}
+    async add(sample: FakeSample) {
+      await encoderGate;
+      if (omitNextPacket) { omitNextPacket = false; return; }
+      encoded.push({ id: sample.id, ptsMs: Math.round(sample.init.timestamp * 1000), durationMs: Math.round(sample.duration * 1000) });
+      this.options.onEncodedPacket({ timestamp: sample.init.timestamp, duration: sample.duration, byteLength: 1 });
+    }
+  }
   class FakeTarget {
     constructor(readonly writable: WritableStream<Uint8Array>) {}
   }
@@ -70,6 +95,8 @@ function fixture(context: TestContext, profile?: StreamingWebCodecsRecorderProfi
   }
 
   class FakeOutput {
+    // Simulate the active audio source having acquired its first real sample.
+    _firstMediaStreamTimestamp = 1;
     private readonly writer: WritableStreamDefaultWriter<Uint8Array>;
     constructor({ target }: { target: FakeTarget }) {
       this.writer = target.writable.getWriter();
@@ -96,15 +123,19 @@ function fixture(context: TestContext, profile?: StreamingWebCodecsRecorderProfi
 
   const library = {
     Output: FakeOutput,
+    VideoSampleSource: FakePaintedSource,
+    VideoSample: FakeSample,
     MediaStreamVideoTrackSource: FakeSource,
     MediaStreamAudioTrackSource: FakeSource,
     AppendOnlyStreamTarget: FakeTarget,
     WebMOutputFormat: FakeFormat,
     Mp4OutputFormat: FakeFormat,
   };
+  const videoTrack = track('video') as unknown as ConstructorParameters<typeof StreamingWebCodecsRecorder>[1];
+  const notify = direct ? registerRecordingPaintTrack(videoTrack, canvas as unknown as HTMLCanvasElement) : null;
   const recorder = new StreamingWebCodecsRecorder(
     {} as MediaStream,
-    track('video') as unknown as ConstructorParameters<typeof StreamingWebCodecsRecorder>[1],
+    videoTrack,
     track('audio') as unknown as ConstructorParameters<typeof StreamingWebCodecsRecorder>[2],
     { videoBitsPerSecond: 5_000_000, audioBitsPerSecond: 256_000, profile },
     library as unknown as typeof import('mediabunny'),
@@ -113,8 +144,13 @@ function fixture(context: TestContext, profile?: StreamingWebCodecsRecorderProfi
   const started = new Promise<void>((resolve) => { recorder.onstart = () => resolve(); });
   const stopped = new Promise<void>((resolve) => { recorder.onstop = () => resolve(); });
   recorder.ondataavailable = ({ data }) => chunks.push(data);
-  context.after(() => { recorder.stop(); releaseDrain(); });
-  return { recorder, sources, chunks, started, stopped, releaseDrain, isDraining: () => draining, getFormatOptions: () => formatOptions };
+  context.after(() => { recorder.stop(); releaseDrain(); releaseEncoder(); });
+  return {
+    recorder, sources, chunks, started, stopped, releaseDrain, isDraining: () => draining, getFormatOptions: () => formatOptions,
+    paint(id: number, at: number) { now = at; canvas.paintId = id; notify?.(); },
+    at(at: number) { now = at; }, ended() { videoTrack.dispatchEvent(new Event('ended')); },
+    omitPacket() { omitNextPacket = true; }, encoded, closed, releaseEncoder,
+  };
 }
 
 test('streaming recorder forwards original bytes and waits for both encoder tails', { timeout: 5000 }, async (context) => {
@@ -136,6 +172,157 @@ test('streaming recorder forwards original bytes and waits for both encoder tail
   run.releaseDrain();
   await run.stopped;
   assert.deepEqual([...new Uint8Array(await new Blob(run.chunks).arrayBuffer())], [1, 2, 3, 4, 5, 6]);
+});
+
+test('direct intake snapshots every pre-Stop paint and drains the encoder before finalizing', { timeout: 5000 }, async context => {
+  const run = fixture(context, 'h264-opus', true);
+  run.recorder.start();
+  assert.equal(run.recorder.usesPaintedVideoFrames, true);
+  run.paint(1, 1005); // Paint even while the muxer is still starting.
+  run.paint(2, 1036);
+  run.paint(3, 1090);
+  run.at(1101);
+  run.recorder.stop();
+  run.paint(4, 1140);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(run.isDraining(), false);
+  run.releaseEncoder();
+  run.releaseDrain();
+  await run.stopped;
+  assert.deepEqual(run.encoded, [
+    { id: 1, ptsMs: 5, durationMs: 31 }, { id: 2, ptsMs: 36, durationMs: 54 }, { id: 3, ptsMs: 90, durationMs: 11 },
+  ]);
+  assert.deepEqual(run.closed, [1, 2, 3]);
+});
+
+test('direct intake cuts on pause and natural input end and preserves the real active intervals', async context => {
+  const run = fixture(context, 'h264-opus', true);
+  run.recorder.start();
+  await run.started;
+  run.paint(1, 1005);
+  run.at(1025);
+  run.recorder.pause();
+  run.paint(2, 1089);
+  run.at(1225);
+  run.recorder.resume();
+  run.paint(3, 1239);
+  run.at(1250);
+  run.ended();
+  run.paint(4, 1300);
+  run.releaseEncoder();
+  run.releaseDrain();
+  await run.stopped;
+  assert.deepEqual(run.encoded, [{ id: 1, ptsMs: 5, durationMs: 20 }, { id: 3, ptsMs: 39, durationMs: 11 }]);
+});
+
+test('a stalled encoder preserves accepted frames and reserves the most recent real pre-cut paint', async context => {
+  const run = fixture(context, 'h264-opus', true);
+  run.recorder.start();
+  await run.started;
+  for (let i = 1; i <= 24; i++) run.paint(i, 1000 + i * 32);
+  assert.equal(run.recorder.state, 'recording');
+  run.at(1780);
+  run.recorder.stop();
+  run.paint(25, 1800);
+  run.releaseEncoder();
+  run.releaseDrain();
+  await run.stopped;
+  assert.deepEqual(run.encoded.map(({ id }) => id), [...Array.from({ length: 16 }, (_, i) => i + 1), 24]);
+  assert.deepEqual(run.encoded.at(-1), { id: 24, ptsMs: 768, durationMs: 12 });
+  assert.equal(run.encoded[15].durationMs, 32); // Preserve the genuine gap.
+  const stats = run.recorder.paintedVideoStats!;
+  assert.equal(stats.receivedPaints, 24);
+  assert.equal(stats.submittedFrames, 17);
+  assert.equal(stats.encodedFrames, 17);
+  assert.equal(stats.supersededFrames, 7);
+  assert.equal(stats.overloadEpisodes, 1);
+  assert.equal(stats.peakBufferedFrames, 17);
+  assert.equal(stats.peakBufferedBytes, 17 * 1280 * 720 * 4);
+  assert.deepEqual(run.closed.sort((a, b) => a - b), Array.from({ length: 24 }, (_, i) => i + 1));
+});
+
+test('overload drains normally when the encoder catches up during recording', async context => {
+  const run = fixture(context, 'h264-opus', true);
+  run.recorder.start();
+  for (let i = 1; i <= 24; i++) run.paint(i, 1000 + i * 32);
+  await run.started;
+  run.releaseEncoder();
+  await new Promise(resolve => setImmediate(resolve));
+  run.paint(25, 1800);
+  run.at(1810);
+  run.recorder.stop();
+  run.releaseDrain();
+  await run.stopped;
+  assert.deepEqual(run.encoded.slice(-2), [
+    { id: 24, ptsMs: 768, durationMs: 32 }, { id: 25, ptsMs: 800, durationMs: 10 },
+  ]);
+});
+
+test('stopping while paused drains the latest overloaded paint only to the original pause cut', async context => {
+  const run = fixture(context, 'h264-opus', true);
+  run.recorder.start();
+  for (let i = 1; i <= 24; i++) run.paint(i, 1000 + i * 32);
+  run.at(1775);
+  run.recorder.pause();
+  run.paint(25, 2000);
+  run.at(7000);
+  run.ended();
+  run.releaseEncoder();
+  run.releaseDrain();
+  await run.stopped;
+  assert.deepEqual(run.encoded.at(-1), { id: 24, ptsMs: 768, durationMs: 7 });
+  assert.equal(run.recorder.paintedVideoStats?.longestDisplayMs, 32);
+});
+
+test('a recent pre-Start paint is the genuine first displayed image on the shared timeline', async context => {
+  const run = fixture(context, 'h264-opus', true);
+  run.paint(100, 1045);
+  run.at(1050);
+  run.recorder.start();
+  run.paint(101, 1070);
+  run.at(1085);
+  run.recorder.stop();
+  run.releaseEncoder();
+  run.releaseDrain();
+  await run.stopped;
+  assert.deepEqual(run.encoded, [
+    { id: 100, ptsMs: 50, durationMs: 20 }, { id: 101, ptsMs: 70, durationMs: 15 },
+  ]);
+  assert.equal(run.recorder.paintedVideoStats?.includedStartImage, true);
+  assert.equal(run.recorder.paintedVideoStats?.startPaintAgeMs, 5);
+});
+
+test('stale pre-roll remains measurable and equal-time paints only display the successor', async context => {
+  const run = fixture(context, 'h264-opus', true);
+  run.paint(1, 500);
+  run.at(1000);
+  run.recorder.start();
+  run.paint(2, 1005);
+  run.paint(3, 1005);
+  run.at(1018);
+  run.recorder.stop();
+  run.releaseEncoder();
+  run.releaseDrain();
+  await run.stopped;
+  assert.deepEqual(run.encoded, [{ id: 3, ptsMs: 5, durationMs: 13 }]);
+  assert.equal(run.recorder.paintedVideoStats?.includedStartImage, false);
+  assert.equal(run.recorder.paintedVideoStats?.startPaintAgeMs, 500);
+  assert.equal(run.recorder.paintedVideoStats?.sameTimestampFrames, 1);
+});
+
+test('the encoder must produce every accepted paint even after Stop', async context => {
+  const run = fixture(context, 'h264-opus', true);
+  const error = new Promise<string>(resolve => { run.recorder.onerror = event => resolve(event.message); });
+  run.recorder.start();
+  await run.started;
+  run.paint(1, 1020);
+  run.at(1040);
+  run.recorder.stop();
+  run.omitPacket();
+  run.releaseEncoder();
+  run.releaseDrain();
+  assert.match(await error, /returned 0 of 1 painted recording frames/);
+  await run.stopped;
 });
 
 test('streaming recorder reports excessive track holdback and drains existing output', { timeout: 5000 }, async (context) => {
@@ -179,6 +366,25 @@ for (const [profile, audio, mime] of [
   run.releaseDrain();
   await run.stopped;
   assert.equal(run.chunks[0].type, run.recorder.mimeType);
+});
+
+test('a canvas the browser cannot snapshot falls back before the direct recorder starts', async context => {
+  let attempts = 0;
+  provideGlobals(context, {
+    MediaStreamTrackProcessor: class {}, VideoEncoder: class {}, AudioEncoder: class {},
+    VideoFrame: class { constructor() { attempts++; throw new DOMException('Canvas is unavailable', 'NotSupportedError'); } },
+  });
+  const video = Object.assign(new EventTarget(), {
+    kind: 'video', readyState: 'live', getSettings: () => ({ width: 1280, height: 720, frameRate: 0 }),
+  });
+  registerRecordingPaintTrack(video as unknown as MediaStreamTrack, {} as HTMLCanvasElement);
+  const stream = { getVideoTracks: () => [video], getAudioTracks: () => [{
+    kind: 'audio', readyState: 'live', getSettings: () => ({}),
+  }] } as unknown as MediaStream;
+  assert.equal(await prepareStreamingWebCodecsRecorder(stream, {
+    profile: 'h264-opus', videoBitsPerSecond: 5_000_000, audioBitsPerSecond: 256_000,
+  }), null);
+  assert.equal(attempts, 1);
 });
 
 test('preparation passes the exact numeric encoder bitrates to the native support checks', async (context) => {
