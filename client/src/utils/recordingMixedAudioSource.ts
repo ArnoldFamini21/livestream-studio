@@ -125,7 +125,9 @@ export function createRecordingMixedAudioSource(track: MediaStreamTrack, config:
         const nativeMs = block.timestamp / 1000;
         if (stats.startAnchor === 'mix-context') {
           if (nativeMs > arrived) insertedMs = Math.min(gapMs, Math.max(0, receiptStepMs ?? 0));
-          else if (firstSourceMs !== null) insertedMs = Math.min(gapMs, Math.max(0, firstSourceMs - previousOutputMs));
+          // At Stop the observed suffix may be shorter than a render cadence.
+          // The available source stamp still bounds a positive terminal step.
+          else insertedMs = Math.min(gapMs, Math.max(0, (firstSourceMs ?? stamp) - previousOutputMs));
         }
         stats.outputEndMs = previousOutputMs + insertedMs;
       }

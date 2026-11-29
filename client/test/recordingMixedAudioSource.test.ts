@@ -109,8 +109,9 @@ for (const pageClock of [false, true]) test(pageClock
       // Only the twelve genuinely missing blocks represent missing audio.
       const reversal = pageClock && sequence >= 2400 && sequence < 4200 && sequence % 60 < 25
         ? (sequence % 120 < 60 ? 45 : -45) : 0;
+      const beforeFinalBlock = pageClock && sequence >= 11975 && sequence < 11999 ? 45 : 0;
       const elapsed = sequence * 10 / (pageClock ? fast : 1);
-      this.timestamp = 1e6 + (elapsed + rawJitterMs[sequence % 8] - reversal) * 1000;
+      this.timestamp = 1e6 + (elapsed + rawJitterMs[sequence % 8] - reversal - beforeFinalBlock) * 1000;
     }
     copyTo(plane: Float32Array, { planeIndex }: { planeIndex: number }) {
       const start = this.sequence * frames;
