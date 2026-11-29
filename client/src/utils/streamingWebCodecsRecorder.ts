@@ -1,4 +1,5 @@
-import type { MediaStreamAudioTrackSource, MediaStreamVideoTrackSource, Output, VideoEncodingConfig } from 'mediabunny';
+import type { AudioEncodingConfig, MediaStreamAudioTrackSource, MediaStreamVideoTrackSource, Output, VideoEncodingConfig } from 'mediabunny';
+import { createRecordingMixedAudioSource } from './recordingMixedAudioSource.ts';
 import { createRecordingOwnedVideoSource } from './recordingOwnedVideoSource.ts';
 import { recordingPaintTrack, createRecordingPaintedVideoSource } from './recordingPaintedVideoSource.ts';
 import { warmRecordingH264Encoder } from './warmRecordingH264Encoder.ts';
@@ -21,6 +22,7 @@ const MAX_TRACK_LEAD_SECONDS = 5;
 export interface StreamingWebCodecsRecorderOptions {
   profile?: StreamingWebCodecsRecorderProfile;
   copyCameraFrames?: boolean;
+  programMix?: boolean;
   videoBitsPerSecond: number;
   audioBitsPerSecond: number;
 }
@@ -90,7 +92,8 @@ export class StreamingWebCodecsRecorder extends EventTarget {
   get paintedVideoStats() {
     return this.paintedVideo ? { ...this.paintedVideo.stats(), encodedFrames: this.encodedPaints } : null;
   }
-  private audio: MediaStreamAudioTrackSource | null = null;
+  private audio: MediaStreamAudioTrackSource | ReturnType<typeof createRecordingMixedAudioSource> = null;
+  private mixedAudio: ReturnType<typeof createRecordingMixedAudioSource> = null;
   private starting: Promise<void> | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
   private pending: Blob[] = [];
@@ -146,29 +149,35 @@ export class StreamingWebCodecsRecorder extends EventTarget {
     const paint = this.usesPaintedVideoFrames && recordingPaintTrack(this.videoTrack);
     const paintedVideo = paint ? createRecordingPaintedVideoSource(paint, videoConfig, this.library) : null;
     const video = paintedVideo ?? ownedVideo ?? new MediaStreamVideoTrackSource(this.videoTrack, videoConfig, { frameRate: null });
-    const audio = new MediaStreamAudioTrackSource(this.audioTrack, {
+    const audioConfig: AudioEncodingConfig = {
       codec: this.profile.audio,
       bitrate: this.options.audioBitsPerSecond,
       onEncodedPacket: (packet) => this.notePacket('audio', packet),
-    });
+    };
+    const mixedAudio = paintedVideo && this.options.programMix
+      ? createRecordingMixedAudioSource(this.audioTrack, audioConfig, this.library) : null;
+    const audio = mixedAudio ?? new MediaStreamAudioTrackSource(this.audioTrack, audioConfig);
     output.addVideoTrack('source' in video ? video.source : video);
-    output.addAudioTrack(audio);
+    output.addAudioTrack('source' in audio ? audio.source : audio);
     this.output = output;
     this.video = video;
     this.ownedVideo = ownedVideo;
     this.paintedVideo = paintedVideo;
     this.audio = audio;
+    this.mixedAudio = mixedAudio;
     this.state = 'recording';
     void video.errorPromise.catch((error) => this.fail(error));
     void audio.errorPromise.catch((error) => this.fail(error));
     this.starting = output.start();
     // Use the same monotonic origin as the live MediaStream audio source.
     const mapFirstTimestamp = (receivedAt: number) => {
+      if (mixedAudio) return receivedAt - mixedAudio.startedAt / 1000;
       const timeline = output as Output & { _firstMediaStreamTimestamp?: number | null };
       timeline._firstMediaStreamTimestamp ??= receivedAt;
       return receivedAt - timeline._firstMediaStreamTimestamp;
     };
     paintedVideo?.start(mapFirstTimestamp, this.starting);
+    mixedAudio?.start(mapFirstTimestamp, this.starting);
     if (ownedVideo) {
       this.starting = this.starting.then(() => {
         if (this.state !== 'inactive') ownedVideo.start(mapFirstTimestamp);
@@ -259,6 +268,7 @@ export class StreamingWebCodecsRecorder extends EventTarget {
   private async finish(): Promise<void> {
     try {
       await this.starting;
+      if (this.mixedAudio) await this.mixedAudio.stop();
       if (this.paintedVideo) await this.paintedVideo.stop();
       if (this.ownedVideo) await this.ownedVideo.stop();
       await this.output?.finalize();
@@ -267,6 +277,7 @@ export class StreamingWebCodecsRecorder extends EventTarget {
       this.fail(error);
       if (this.output?.state === 'started') await this.output.cancel().catch(() => {});
     } finally {
+      if (this.mixedAudio) await this.mixedAudio.stop();
       if (this.timer !== null) clearInterval(this.timer);
       this.timer = null;
       // A failed muxer startup can skip the normal drain above. Release any

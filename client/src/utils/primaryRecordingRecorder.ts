@@ -68,6 +68,7 @@ export async function preparePrimaryRecordingRecorder(
     const { prepareStreamingWebCodecsRecorder } = await import('./streamingWebCodecsRecorder.ts');
     const recorder = await prepareStreamingWebCodecsRecorder(stream, {
       profile, videoBitsPerSecond, audioBitsPerSecond, copyCameraFrames: isCamera && encoder === 'webcodecs-owned',
+      programMix: useFlushableOpusRecording && !isCamera,
     });
     if (recorder) window.dispatchEvent(new CustomEvent('studio-recording-recorder', { detail: { recorder, stream } }));
     return recorder;
