@@ -31,8 +31,9 @@ function fixture(t: TestContext, processor = true) {
   const output = new Track('canvas', 'video');
   const frames: Array<number | string> = [];
   const closes: number[] = [];
+  const rectangles: number[][] = [];
   const modes: string[] = [];
-  let controller: ReadableStreamDefaultController<{ timestamp: number; close(): void }>;
+  let controller: ReadableStreamDefaultController<{ timestamp: number; displayWidth?: number; displayHeight?: number; close(): void }>;
   let processors = 0;
   let cancelled = 0;
   let playbackStarts = 0;
@@ -41,7 +42,8 @@ function fixture(t: TestContext, processor = true) {
     captureStream: () => new Stream([output]),
     getContext: () => ({
       fillRect: () => frames.push('black'),
-      drawImage: (image: { timestamp?: number }) => {
+      drawImage: (image: { timestamp?: number }, ...rect: number[]) => {
+        rectangles.push(rect);
         if (failDraw) throw Error('lost canvas');
         frames.push(image.timestamp ?? 'playback');
       },
@@ -53,7 +55,9 @@ function fixture(t: TestContext, processor = true) {
     pause: () => {},
     getVideoPlaybackQuality: () => ({ totalVideoFrames: 1 }),
   };
-  function push(timestamp: number) { controller.enqueue({ timestamp, close: () => closes.push(timestamp) }); }
+  function push(timestamp: number, displayWidth?: number, displayHeight?: number) {
+    controller.enqueue({ timestamp, displayWidth, displayHeight, close: () => closes.push(timestamp) });
+  }
   class Processor {
     readable = new ReadableStream({
       start(next) { controller = next; push(100); },
@@ -91,7 +95,7 @@ function fixture(t: TestContext, processor = true) {
     t.after(() => old ? Object.defineProperty(globalThis, key, old) : Reflect.deleteProperty(globalThis, key));
   }
   return {
-    camera, microphone, output, frames, closes, modes, push,
+    camera, microphone, output, frames, closes, modes, push, rectangles,
     processors: () => processors, cancelled: () => cancelled, playbackStarts: () => playbackStarts, failDraw: () => { failDraw = true; },
     end: () => controller.close(),
     stream: new Stream([camera, microphone]) as unknown as MediaStream,
@@ -349,4 +353,18 @@ test('a shared camera draw failure ends the partial take and releases only the p
   assert.equal(f.output.stops, 1);
   assert.equal(f.camera.stops + f.microphone.stops, 0);
   assert.deepEqual(f.closes, [100, 200]);
+});
+
+
+test('a rotated camera picture keeps its aspect inside the active recording size', async t => {
+  const f = fixture(t);
+  const bridge = openDeviceCameraBridge(f.camera as unknown as MediaStreamTrack, () => assert.fail())!;
+  await nextTurn();
+  f.push(200, 720, 1280); await nextTurn();
+  assert.deepEqual(f.rectangles.at(-1), [437.5, 0, 405, 720]);
+  assert.deepEqual(f.frames.slice(-2), ['black', 200]);
+  f.push(300, 1280, 720); await nextTurn();
+  assert.deepEqual(f.rectangles.at(-1), [0, 0, 1280, 720]);
+  assert.deepEqual(f.closes, [100, 200, 300]);
+  bridge.stop();
 });

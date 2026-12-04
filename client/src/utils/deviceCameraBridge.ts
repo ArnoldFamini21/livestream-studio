@@ -89,7 +89,17 @@ export function captureCameraFrames(
           if (action === 'black' || !camera.enabled || camera.muted || camera.readyState !== 'live') paintBlack();
           else if (beforeRead !== privacyEpoch) continue;
           else {
-            context.drawImage(frame, 0, 0, canvas.width, canvas.height);
+            const { width, height } = canvas;
+            const { displayWidth, displayHeight } = frame;
+            // Camera dimensions can rotate in place while an ISO take keeps
+            // its original encoded dimensions. Preserve the oriented picture.
+            if (displayWidth && displayHeight && displayWidth * height !== displayHeight * width) {
+              const scale = Math.min(width / displayWidth, height / displayHeight);
+              const w = displayWidth * scale, h = displayHeight * scale;
+              context.fillStyle = 'black';
+              context.fillRect(0, 0, width, height);
+              context.drawImage(frame, (width - w) / 2, (height - h) / 2, w, h);
+            } else context.drawImage(frame, 0, 0, width, height);
             finishPaint(false);
           }
           if (!drewFrame) { drewFrame = true; gotFrame(); }
