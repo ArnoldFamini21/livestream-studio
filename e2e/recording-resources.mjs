@@ -7,7 +7,9 @@ export function observeCaptureResources() {
     cameraFrames: { intervalMs: 1000, maxSamples: 1300, busyPolls: 0, samples: [] },
     // Browser counters of each recorded input track: frames the source produced,
     // delivered to sinks and discarded before delivery (video), and audio frames.
-    trackStats: { intervalMs: 1000, maxSamples: 6000, samples: [] },
+    // Allow a device track, a delivery track and all recorded tracks to be
+    // sampled through the last second of a three-seat 20-minute rehearsal.
+    trackStats: { intervalMs: 1000, maxSamples: 8 * 1300, samples: [] },
     writes: { count: 0, pending: 0, peakPending: 0, pendingBytes: 0, peakPendingBytes: 0, longestWriteMs: 0, longestCloseMs: 0, longest: [] },
   };
   if (window.PerformanceObserver?.supportedEntryTypes.includes("longtask")) {
@@ -51,6 +53,17 @@ export function observeCaptureResources() {
       },
     });
   }
+  function readProcessorCounts(track) {
+    return (processors.get(track) ?? []).map(({ id, processor, requestedBufferSize }) => {
+      const counts = { id, requestedBufferSize };
+      try {
+        const { totalFrames, discardedFrames } = processor;
+        if (Number.isFinite(totalFrames)) counts.totalFrames = totalFrames;
+        if (Number.isFinite(discardedFrames)) counts.discardedFrames = discardedFrames;
+      } catch { counts.unavailable = true; }
+      return counts;
+    });
+  }
   const isCameraInput = track => track.kind === "video" && track.width === 1280 && track.height === 720;
   let reading = false;
   setInterval(async () => {
@@ -64,28 +77,25 @@ export function observeCaptureResources() {
     }
     const recordedTrackId = recorder.settings.find(isCameraInput).trackId;
     const trackId = recorder.cameraSource?.trackId ?? recordedTrackId;
-    const sample = { requestedAtMs: performance.now(), recorderId: recorder.id, trackId, recordedTrackId, status: "no-sender" };
+    const deliveryTrackId = recorder.cameraSource?.deliveryTrackId ?? trackId;
+    const sample = { requestedAtMs: performance.now(), recorderId: recorder.id, trackId, recordedTrackId, deliveryTrackId, status: "no-sender" };
     const cameraTrack = soak.recorderTracks?.find(entry => entry.recorderId === recorder.id && entry.track.id === trackId)?.track;
-    sample.processors = (processors.get(cameraTrack) ?? []).map(({ id, processor, requestedBufferSize }) => {
-      const counts = { id, requestedBufferSize };
-      try {
-        const { totalFrames, discardedFrames } = processor;
-        if (Number.isFinite(totalFrames)) counts.totalFrames = totalFrames;
-        if (Number.isFinite(discardedFrames)) counts.discardedFrames = discardedFrames;
-      } catch { counts.unavailable = true; }
-      return counts;
-    });
+    sample.processors = readProcessorCounts(cameraTrack);
+    if (deliveryTrackId !== trackId) {
+      const deliveryTrack = soak.recorderTracks.find(entry => entry.recorderId === recorder.id && entry.track.id === deliveryTrackId)?.track;
+      sample.deliveryProcessors = readProcessorCounts(deliveryTrack);
+    }
     reading = true;
     try {
       for (const [peer, peerId] of soak.peers) {
         if (peer.connectionState !== "connected") continue;
-        const sender = peer.getSenders().find(candidate => candidate.track?.id === trackId);
+        const sender = peer.getSenders().find(candidate => candidate.track?.id === deliveryTrackId);
         if (!sender) continue;
         sample.peerId = peerId;
         const stats = await sender.getStats();
         sample.status = "no-counter";
         for (const source of stats.values()) {
-          if (source.type !== "media-source" || source.kind !== "video" || source.trackIdentifier !== trackId || !Number.isFinite(source.frames)) continue;
+          if (source.type !== "media-source" || source.kind !== "video" || source.trackIdentifier !== deliveryTrackId || !Number.isFinite(source.frames)) continue;
           Object.assign(sample, {
             status: "ok",
             sourceId: source.id,

@@ -183,9 +183,10 @@ function installObserver({ folder, useVp8Fallback, h264MimeType, programMimeType
       chunkChecksums: [],
     };
     state.recorders.push(row);
-    recorder.addEventListener("studio-recording-camera-source", ({ detail: { camera, mode } }) => {
-      row.cameraSource = { trackId: camera.id, mode };
+    recorder.addEventListener("studio-recording-camera-source", ({ detail: { camera, deliveryTrack = camera, mode } }) => {
+      row.cameraSource = { trackId: camera.id, deliveryTrackId: deliveryTrack.id, mode };
       state.recorderTracks.push({ recorderId: row.id, track: camera });
+      if (deliveryTrack !== camera) state.recorderTracks.push({ recorderId: row.id, track: deliveryTrack });
     });
     // Marks place recorder calls on the Chromium trace clock (SOAK_TRACE).
     const video = row.settings.find(track => track.kind === "video");
