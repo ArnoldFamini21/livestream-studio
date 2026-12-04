@@ -161,6 +161,8 @@ function fixture(context: TestContext, profile?: StreamingWebCodecsRecorderProfi
     paint(id: number, at: number) { now = at; canvas.paintId = id; notify?.(); },
     changeCanvas(id: number) { canvas.paintId = id; },
     slowEncoder() { slowAdds = true; },
+    finishEncoder() { slowAdds = false; for (const release of blockedAdds.splice(0)) release(); },
+    resizeCanvas(width: number, height: number) { canvas.width = width; canvas.height = height; },
     async finishOneAdd() {
       await new Promise(resolve => setImmediate(resolve));
       assert.equal(blockedAdds.length, 1);
@@ -260,7 +262,7 @@ test('direct intake cuts on pause and natural input end and preserves the real a
   assert.deepEqual(run.encoded, [{ id: 1, ptsMs: 5, durationMs: 20 }, { id: 3, ptsMs: 39, durationMs: 11 }]);
 });
 
-test('a stalled encoder retains only its accepted frame and the newest actual pre-cut ISO paint', async context => {
+test('a stalled camera keeps spaced real pictures and the newest pre-cut paint within a bounded snapshot budget', async context => {
   const run = fixture(context, 'h264-opus', true, true);
   run.recorder.start();
   await run.started;
@@ -274,21 +276,24 @@ test('a stalled encoder retains only its accepted frame and the newest actual pr
   run.releaseEncoder();
   run.releaseDrain();
   await run.stopped;
-  assert.deepEqual(run.encoded, [{ id: 1, ptsMs: 32, durationMs: 32 }, { id: 24, ptsMs: 768, durationMs: 12 }]);
+  assert.deepEqual(run.encoded, [
+    { id: 1, ptsMs: 32, durationMs: 32 }, { id: 12, ptsMs: 384, durationMs: 32 },
+    { id: 23, ptsMs: 736, durationMs: 32 }, { id: 24, ptsMs: 768, durationMs: 12 },
+  ]);
   const stats = run.recorder.paintedVideoStats!;
   assert.equal(stats.receivedPaints, 24);
-  assert.equal(stats.submittedFrames, 2);
-  assert.equal(stats.encodedFrames, 2);
-  assert.equal(stats.snapshotsTaken, 2);
-  assert.equal(stats.supersededFrames, 22);
-  assert.equal(stats.supersededBeforeSnapshot, 22);
+  assert.equal(stats.submittedFrames, 4);
+  assert.equal(stats.encodedFrames, 4);
+  assert.equal(stats.snapshotsTaken, 4);
+  assert.equal(stats.supersededFrames, 20);
+  assert.equal(stats.supersededBeforeSnapshot, 20);
   assert.equal(stats.overloadEpisodes, 1);
-  assert.equal(stats.peakBufferedFrames, 2);
-  assert.equal(stats.peakBufferedBytes, 2 * 1280 * 720 * 4);
-  assert.deepEqual(run.closed, [1, 24]);
+  assert.equal(stats.peakBufferedFrames, 4);
+  assert.equal(stats.peakBufferedBytes, 4 * 1280 * 720 * 4);
+  assert.deepEqual(run.closed, [1, 12, 23, 24]);
 });
 
-test('under sustained backpressure each encoder turn receives the latest completed camera picture', async context => {
+test('continued congestion evicts old camera snapshots and preserves the latest real Stop picture', async context => {
   const run = fixture(context, 'h264-opus', true, true);
   run.slowEncoder();
   run.recorder.start();
@@ -300,16 +305,38 @@ test('under sustained backpressure each encoder turn receives the latest complet
   for (let i = 61; i <= 90; i++) run.paint(i, 1000 + i * 40);
   run.at(4612);
   run.recorder.stop();
-  await run.finishOneAdd();
-  await run.finishOneAdd();
+  run.finishEncoder();
   run.releaseDrain();
   await run.stopped;
   assert.deepEqual(run.encoded, [
-    { id: 1, ptsMs: 40, durationMs: 40 }, { id: 30, ptsMs: 1200, durationMs: 40 },
-    { id: 60, ptsMs: 2400, durationMs: 40 }, { id: 90, ptsMs: 3600, durationMs: 12 },
+    { id: 1, ptsMs: 40, durationMs: 40 }, { id: 19, ptsMs: 760, durationMs: 40 },
+    { id: 46, ptsMs: 1840, durationMs: 40 }, { id: 73, ptsMs: 2920, durationMs: 40 },
+    { id: 82, ptsMs: 3280, durationMs: 40 }, { id: 90, ptsMs: 3600, durationMs: 12 },
   ]);
-  assert.deepEqual(run.closed, [1, 30, 60, 90]);
-  assert.equal(run.recorder.paintedVideoStats?.supersededBeforeSnapshot, 86);
+  assert.equal(run.closed.length, run.recorder.paintedVideoStats?.snapshotsTaken);
+  assert.equal(new Set(run.closed).size, run.closed.length);
+  assert.ok(run.recorder.paintedVideoStats!.snapshotsTaken < 15);
+});
+
+test('a blocked 1080p program encoder drains genuine interior paints with their original timing and cut', async context => {
+  const run = fixture(context, 'h264-opus', true);
+  run.resizeCanvas(1920, 1080);
+  run.recorder.start();
+  await run.started;
+  for (let id = 1; id <= 29; id++) run.paint(id, 1000 + id * 40);
+  run.changeCanvas(999);
+  run.at(2173);
+  run.recorder.stop();
+  run.releaseEncoder();
+  run.releaseDrain();
+  await run.stopped;
+  assert.deepEqual(run.encoded, [
+    { id: 1, ptsMs: 40, durationMs: 40 }, { id: 19, ptsMs: 760, durationMs: 40 },
+    { id: 28, ptsMs: 1120, durationMs: 40 }, { id: 29, ptsMs: 1160, durationMs: 13 },
+  ]);
+  assert.equal(run.recorder.paintedVideoStats?.peakBufferedBytes, 4 * 1920 * 1080 * 4);
+  assert.equal(new Set(run.closed).size, 29);
+  assert.equal(run.closed.length, 29);
 });
 
 test('a program canvas change outside a completed paint never leaks into the final picture', async context => {
@@ -383,6 +410,35 @@ test('a delayed ISO keeps its actual pre-pause boundary and excludes pictures pa
   ]);
   assert.deepEqual(run.closed, [1, 3, 4]);
   assert.equal(run.recorder.paintedVideoStats?.peakBufferedFrames, 3);
+});
+
+test('queued interior pictures drain on both sides of a pause in media-time order', async context => {
+  const run = fixture(context, 'h264-opus', true, true);
+  run.recorder.start();
+  await run.started;
+  run.paint(1, 1010);
+  run.paint(2, 1030);
+  run.paint(3, 1400);
+  run.paint(4, 1420);
+  run.at(1440);
+  run.recorder.pause();
+  run.paint(99, 1500);
+  run.at(2440);
+  run.recorder.resume();
+  run.paint(5, 2460);
+  run.paint(6, 2800);
+  run.paint(7, 2820);
+  run.at(2850);
+  run.recorder.stop();
+  run.releaseEncoder();
+  run.releaseDrain();
+  await run.stopped;
+  assert.deepEqual(run.encoded, [
+    { id: 1, ptsMs: 10, durationMs: 20 }, { id: 3, ptsMs: 400, durationMs: 20 },
+    { id: 4, ptsMs: 420, durationMs: 20 }, { id: 6, ptsMs: 800, durationMs: 20 },
+    { id: 7, ptsMs: 820, durationMs: 30 },
+  ]);
+  assert.deepEqual(run.closed, [1, 3, 4, 6, 7]);
 });
 
 test('a recent pre-Start paint is the genuine first displayed image on the shared timeline', async context => {
