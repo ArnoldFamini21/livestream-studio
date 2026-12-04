@@ -1,111 +1,8 @@
+import { captureCameraFrames, sharedCameraCapture, sourceCameraDevice, type CameraCapture } from './deviceCameraBridge.ts';
 import { correctNativeAacPriming, prewarmNativeAacPriming } from './nativeAacRecording.ts';
-import { registerRecordingPaintTrack } from './recordingPaintedVideoSource.ts';
 import { createFrameTicker, type FrameTicker } from './frameTicker.ts';
 import { getOriginalRecordingMicrophone } from './audioEnhancement.ts';
 import { selectProgramHardwareMimeType } from './programHardwareRecording.ts';
-
-interface CameraCapture {
-  output: MediaStreamTrack;
-  ready: Promise<void>;
-  stop(): void;
-}
-
-interface FrameProcessor {
-  new(options: { track: MediaStreamTrack; maxBufferSize: number }): { readable: ReadableStream<VideoFrame> };
-}
-
-/** A reader with a one-frame queue keeps only the newest camera image when
- * Chrome is busy. Drawing the frame directly avoids a second video playback
- * queue and releases the camera buffer before asking for the next one. */
-function captureCameraFrames(
-  camera: MediaStreamTrack, canvas: HTMLCanvasElement, context: CanvasRenderingContext2D,
-  directRecording: boolean, frameAction: () => 'capture' | 'black' | 'skip', onEnded: () => void,
-): CameraCapture | null {
-  const Processor = (globalThis as typeof globalThis & { MediaStreamTrackProcessor?: FrameProcessor }).MediaStreamTrackProcessor;
-  if (!Processor) return null;
-  let track: MediaStreamTrack | undefined;
-  try { [track] = canvas.captureStream(0).getVideoTracks(); }
-  catch { return null; }
-  const output = track as CanvasCaptureMediaStreamTrack | undefined;
-  if (!output || typeof output.requestFrame !== 'function') { output?.stop(); return null; }
-  let reader: ReadableStreamDefaultReader<VideoFrame>;
-  try {
-    reader = new Processor({ track: camera, maxBufferSize: 1 }).readable.getReader();
-  } catch {
-    output.stop();
-    return null;
-  }
-  const notifyPaint = directRecording ? registerRecordingPaintTrack(output, canvas, { stableBetweenPaints: true }) : null;
-  let requestedInitialFrame = false;
-  let canvasIsBlack = false;
-  const finishPaint = (black: boolean) => {
-    canvasIsBlack = black;
-    notifyPaint?.();
-    // The direct encoder reads the canvas. Prime its private track once so
-    // the encoder probe can read the dimensions. Native capture uses every frame.
-    if (!directRecording || !requestedInitialFrame) {
-      output.requestFrame();
-      requestedInitialFrame = true;
-    }
-  };
-  let stopped = false;
-  let drewFrame = false;
-  let lastTimestamp = -Infinity;
-  let gotFrame!: () => void;
-  let noFrame!: () => void;
-  const ready = new Promise<void>((resolve, reject) => {
-    gotFrame = resolve;
-    noFrame = () => reject(new Error('Camera did not deliver a frame'));
-  });
-  const paintBlack = () => {
-    const action = frameAction();
-    if (stopped || action === 'skip' || (action === 'black' && canvasIsBlack)) return;
-    context.fillStyle = 'black';
-    context.fillRect(0, 0, canvas.width, canvas.height);
-    finishPaint(true);
-  };
-  camera.addEventListener('mute', paintBlack);
-  const sourceEnded = () => { void reader.cancel().catch(() => {}); };
-  camera.addEventListener('ended', sourceEnded);
-  void (async () => {
-    try {
-      while (!stopped) {
-        const { done, value: frame } = await reader.read();
-        if (done) break;
-        try {
-          if (stopped || frame.timestamp <= lastTimestamp) continue;
-          lastTimestamp = frame.timestamp;
-          const action = frameAction();
-          if (action === 'skip') continue;
-          if (action === 'black' || !camera.enabled || camera.muted || camera.readyState !== 'live') paintBlack();
-          else {
-            context.drawImage(frame, 0, 0, canvas.width, canvas.height);
-            finishPaint(false);
-          }
-          if (!drewFrame) { drewFrame = true; gotFrame(); }
-        } finally { frame.close(); }
-      }
-    } catch {
-      // The native recorder closes a partial take if its input fails mid-take.
-    } finally {
-      if (!drewFrame) noFrame();
-      if (!stopped && drewFrame) onEnded();
-      if (!stopped) await reader.cancel().catch(() => {});
-      reader.releaseLock();
-    }
-  })();
-  return {
-    ready, output,
-    stop() {
-      if (stopped) return;
-      stopped = true;
-      camera.removeEventListener('mute', paintBlack);
-      camera.removeEventListener('ended', sourceEnded);
-      void reader.cancel().catch(() => {});
-      output.stop();
-    },
-  };
-}
 
 function captureCameraPlayback(
   camera: MediaStreamTrack, canvas: HTMLCanvasElement, context: CanvasRenderingContext2D, frameRate: number,
@@ -190,39 +87,49 @@ export async function preparePacedCameraInput<T extends CameraRecorder>(
   const [camera, extraCamera] = stream.getVideoTracks();
   const [audio, extraAudio] = stream.getAudioTracks();
   if (!camera || !audio || extraCamera || extraAudio || camera.readyState !== 'live' || audio.readyState !== 'live') return null;
-  const { width, height, frameRate: reportedFrameRate = 30 } = camera.getSettings();
+  const device = sourceCameraDevice(camera);
+  const { width, height, frameRate: reportedFrameRate = 30 } = device.getSettings();
   if (!width || !height || !(reportedFrameRate > 0) || (recorderKind === 'native' && reportedFrameRate > 30.05)) return null;
   const frameRate = Math.min(30, reportedFrameRate);
 
-  const canvas = document.createElement('canvas');
-  canvas.width = width;
-  canvas.height = height;
-  const context = canvas.getContext('2d', { alpha: false, desynchronized: true });
-  if (!context || typeof canvas.captureStream !== 'function') return null;
   let capture: CameraCapture | null = null;
   let recorder: T | null = null;
   let started = false;
   let cameraEnded = false;
+  const ended = () => {
+    cameraEnded = true;
+    if (recorder && recorder.state !== 'inactive') recorder.stop();
+  };
+  let mode: 'processor' | 'playback' = 'processor';
   try {
-    capture = captureCameraFrames(camera, canvas, context, recorderKind === 'streaming', () => {
-      if (started && recorder?.state === 'inactive') return 'skip';
-      // Keep the private canvas black through a pause. The direct encoder
-      // measures the cut itself and resumes on the next live paint.
-      if (recorder?.state === 'paused') return recorderKind === 'streaming' ? 'black' : 'skip';
-      return 'capture';
-    }, () => {
-      cameraEnded = true;
-      if (recorder && recorder.state !== 'inactive') recorder.stop();
-    });
-    if (capture) {
-      try { await waitForCapture(capture); }
-      catch { capture.stop(); capture = null; }
-    }
-    const mode = capture ? 'processor' : 'playback';
-    if (!capture) {
-      if (recorderKind === 'streaming') return null;
-      capture = captureCameraPlayback(camera, canvas, context, frameRate);
+    const shared = recorderKind === 'streaming' && sharedCameraCapture(camera);
+    if (shared) {
+      // All live consumers already share this painted canvas. The recorder
+      // only subscribes to its ground-truth paint events for this take.
+      camera.addEventListener('ended', ended);
+      capture = { output: camera, ready: shared.ready, stop: () => camera.removeEventListener('ended', ended) };
       await waitForCapture(capture);
+    } else {
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const context = canvas.getContext('2d', { alpha: false, desynchronized: true });
+      if (!context || typeof canvas.captureStream !== 'function') return null;
+      capture = captureCameraFrames(camera, canvas, context, recorderKind === 'streaming' ? 'recorder' : 'native', () => {
+        if (started && recorder?.state === 'inactive') return 'skip';
+        if (recorder?.state === 'paused') return recorderKind === 'streaming' ? 'black' : 'skip';
+        return 'capture';
+      }, ended);
+      if (capture) {
+        try { await waitForCapture(capture); }
+        catch { capture.stop(); capture = null; }
+      }
+      if (!capture) {
+        if (recorderKind === 'streaming') return null;
+        mode = 'playback';
+        capture = captureCameraPlayback(camera, canvas, context, frameRate);
+        await waitForCapture(capture);
+      }
     }
     if (cameraEnded || camera.readyState !== 'live') { capture.stop(); return null; }
     recorder = await prepare(new MediaStream([capture.output, getOriginalRecordingMicrophone(audio)]));
@@ -233,7 +140,7 @@ export async function preparePacedCameraInput<T extends CameraRecorder>(
     }, { once: true });
     const cleanup = capture.stop;
     recorder.addEventListener('stop', cleanup, { once: true });
-    recorder.dispatchEvent(new CustomEvent('studio-recording-camera-source', { detail: { camera, mode } }));
+    recorder.dispatchEvent(new CustomEvent('studio-recording-camera-source', { detail: { camera: device, deliveryTrack: camera, mode } }));
     return { recorder, cleanup };
   } catch {
     capture?.stop();

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import test, { type TestContext } from 'node:test';
+import { openDeviceCameraBridge, sourceCameraDevice } from '../src/utils/deviceCameraBridge.ts';
 import { recordingPaintTrack } from '../src/utils/recordingPaintedVideoSource.ts';
 import { getStreamingCaptureEncoder } from '../src/utils/recordingCaptureMetadata.ts';
 import { StreamingWebCodecsRecorder } from '../src/utils/streamingWebCodecsRecorder.ts';
@@ -32,6 +33,7 @@ function fixture(t: TestContext, processor = true) {
   const closes: number[] = [];
   const modes: string[] = [];
   let controller: ReadableStreamDefaultController<{ timestamp: number; close(): void }>;
+  let processors = 0;
   let cancelled = 0;
   let playbackStarts = 0;
   let failDraw = false;
@@ -58,6 +60,7 @@ function fixture(t: TestContext, processor = true) {
       cancel() { cancelled++; },
     });
     constructor(init: { track: Track; maxBufferSize: number }) {
+      processors++;
       assert.equal(init.track, camera);
       assert.equal(init.maxBufferSize, 1);
     }
@@ -89,7 +92,7 @@ function fixture(t: TestContext, processor = true) {
   }
   return {
     camera, microphone, output, frames, closes, modes, push,
-    cancelled: () => cancelled, playbackStarts: () => playbackStarts, failDraw: () => { failDraw = true; },
+    processors: () => processors, cancelled: () => cancelled, playbackStarts: () => playbackStarts, failDraw: () => { failDraw = true; },
     end: () => controller.close(),
     stream: new Stream([camera, microphone]) as unknown as MediaStream,
     prepare: () => preparePacedCameraRecorder(new Stream([camera, microphone]) as unknown as MediaStream, 8_500_000, 128_000),
@@ -292,4 +295,58 @@ test('unsupported flushable camera capture falls back to the normal recorder wit
   assert.equal(build.mock.callCount(), 0);
   assert.equal(f.playbackStarts(), 0);
   assert.equal(f.camera.stops + f.microphone.stops, 0);
+});
+
+
+test('the call and each take use one device reader and the same completed camera paints', async t => {
+  const f = fixture(t);
+  const device = f.camera as unknown as MediaStreamTrack;
+  let failures = 0;
+  const bridge = openDeviceCameraBridge(device, () => failures++)!;
+  assert.equal(sourceCameraDevice(bridge.output), device);
+  await nextTurn();
+  const paint = recordingPaintTrack(bridge.output)!;
+  assert.ok(paint.lastPaintMs !== null);
+  const visible: Array<number | string> = [];
+  paint.listeners.add(() => visible.push(f.frames.at(-1)!));
+  const stream = new MediaStream([bridge.output, f.microphone as unknown as MediaStreamTrack]);
+  const take = await preparePacedCameraInput(stream, async input => new MediaRecorder(input), 'streaming');
+  assert.ok(take);
+  assert.equal(take.recorder.stream.getVideoTracks()[0], bridge.output);
+  assert.equal(f.processors(), 1);
+  take.recorder.start();
+  f.push(200); await nextTurn();
+  f.push(201); // Queued when the user turns the camera off and back on.
+  f.camera.enabled = false; bridge.setEnabled();
+  assert.equal(bridge.output.enabled, false);
+  f.camera.enabled = true; bridge.setEnabled(); await nextTurn();
+  f.push(300); await nextTurn();
+  assert.deepEqual(visible, [200, 'black', 300]);
+  take.recorder.stop(); take.cleanup();
+  f.push(400); await nextTurn();
+  assert.equal(f.output.stops, 0);
+  assert.equal(f.output.requests, 5);
+  assert.deepEqual(f.closes, [100, 200, 201, 300, 400]);
+  f.camera.readyState = 'ended'; f.camera.dispatchEvent(new Event('ended'));
+  await nextTurn();
+  assert.equal(f.output.enabled, false);
+  assert.equal(f.frames.at(-1), 'black');
+  assert.equal(f.output.stops, 1);
+  assert.equal(failures, 0);
+});
+
+test('a shared camera draw failure ends the partial take and releases only the private canvas', async t => {
+  const f = fixture(t);
+  let failures = 0;
+  const bridge = openDeviceCameraBridge(f.camera as unknown as MediaStreamTrack, () => failures++)!;
+  const stream = new MediaStream([bridge.output, f.microphone as unknown as MediaStreamTrack]);
+  const take = await preparePacedCameraInput(stream, async input => new MediaRecorder(input), 'streaming');
+  assert.ok(take);
+  take.recorder.start();
+  f.failDraw(); f.push(200); await nextTurn();
+  assert.equal(take.recorder.state, 'inactive');
+  assert.equal(failures, 1);
+  assert.equal(f.output.stops, 1);
+  assert.equal(f.camera.stops + f.microphone.stops, 0);
+  assert.deepEqual(f.closes, [100, 200]);
 });

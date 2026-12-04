@@ -1420,7 +1420,7 @@ export function StudioRoom() {
     updateAudioProcessing,
     updateVideoQuality,
     onAudioOutputDeviceChange,
-  } = useMediaDevices(cameraOnly, usePacedCameraRecording || useFlushableOpusRecording ? broadcastAudioBus.getContext : undefined);
+  } = useMediaDevices(cameraOnly, usePacedCameraRecording || useFlushableOpusRecording ? broadcastAudioBus.getContext : undefined, useFlushableOpusRecording);
   useEffect(() => {
     if (useFlushableOpusRecording && rawLocalStream?.getVideoTracks().some(track => track.readyState === 'live')) {
       void warmRecordingH264Encoder();
