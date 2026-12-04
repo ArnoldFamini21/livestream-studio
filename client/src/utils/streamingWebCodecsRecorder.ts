@@ -255,7 +255,7 @@ export class StreamingWebCodecsRecorder extends EventTarget {
     const cutMs = performance.now();
     this.video?.pause(cutMs);
     const pcmAudio = this.mixedAudio ?? this.deviceAudio;
-    if (pcmAudio) void pcmAudio.stop();
+    if (pcmAudio) void pcmAudio.stop(cutMs);
     else this.audio?.pause(cutMs);
     void this.finish();
   }
