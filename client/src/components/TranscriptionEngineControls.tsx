@@ -58,7 +58,7 @@ export function TranscriptionEngineControls({ settings, onChange, progress, busy
         </>
       ) : (
         <span style={styles.note}>
-          Sends the track to the studio server, which needs OPENAI_API_KEY. Long tracks are sent in 10 minute parts.
+          Sends audio only through Studio to OpenAI. API charges may apply. Long tracks are sent in ten-minute parts.
         </span>
       )}
       {progress && (

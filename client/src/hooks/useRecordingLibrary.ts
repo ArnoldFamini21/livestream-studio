@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { RecordingExportJobResponse } from '@studio/shared';
 import { acknowledgeRecordingBackups, getRecordingBackupId, listRecoverableRecordings, registerRecordingBackup, retainRecordingBackups } from '../utils/recordingRecovery.ts';
-import { openRecordingDb, RECORDING_FILE_STORE as FILE_STORE, RECORDING_SESSION_STORE as SESSION_STORE, RECORDING_TRANSCRIPT_STORE } from '../utils/recordingLibraryStorage.ts';
+import { openRecordingDb, RECORDING_FILE_STORE as FILE_STORE, RECORDING_SESSION_STORE as SESSION_STORE, RECORDING_TRANSCRIPT_STORE, transcriptJobKey } from '../utils/recordingLibraryStorage.ts';
 import {
   normalizeRecordingCaptureMetadata,
   type RecordingCaptureMetadata,
@@ -280,6 +280,7 @@ async function deleteRecordingSession(sessionId: string): Promise<void> {
       throw new Error(`Open Share for review in ${current.reviewStudio.name} and revoke the review link before deleting this recording.`);
     }
     transaction.objectStore(RECORDING_TRANSCRIPT_STORE).delete(sessionId);
+    transaction.objectStore(RECORDING_TRANSCRIPT_STORE).delete(transcriptJobKey(sessionId));
     sessions.delete(sessionId);
     const fileStore = transaction.objectStore(FILE_STORE);
     files.forEach((file) => fileStore.delete(file.id));

@@ -287,7 +287,7 @@ export function buildCleanupEdl(input: { title: string; track: EditListTrack; fr
 
 // ---------- Re-timed SRT ----------
 
-function formatSrtTime(seconds: number): string {
+export function formatSrtTime(seconds: number): string {
   const totalMs = Math.max(0, Math.round(seconds * 1000));
   const ms = totalMs % 1000;
   const totalSeconds = Math.floor(totalMs / 1000);

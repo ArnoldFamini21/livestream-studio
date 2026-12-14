@@ -1,5 +1,6 @@
 import { RecordingRecoveryNotice } from './RecordingRecoveryNotice.tsx';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import { TRANSCRIPT_WORKSPACE, validateImport } from '../utils/transcriptProcessing.ts';
 import { useNavigate, useSearchParams, Link } from 'react-router-dom';
 import QRCode from 'qrcode';
 import { GoogleDriveStorage } from './GoogleDriveStorage.tsx';
@@ -211,8 +212,14 @@ async function writeClipboardText(text: string): Promise<void> {
   }
 }
 
+const LibraryTranscript = lazy(() => import('./RecordingTranscriptEditor.tsx')
+  .then(module => ({ default: module.RecordingTranscriptEditor })));
+
 function downloadTextFile(text: string, fileName: string, type: string) {
-  const blob = new Blob([text], { type });
+  downloadLibraryFile(new Blob([text], { type }), fileName);
+}
+
+function downloadLibraryFile(blob: Blob, fileName: string) {
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = url;
@@ -351,6 +358,33 @@ export function HomePage() {
   const [serverWorkspaceTeamCatalogError, setServerWorkspaceTeamCatalogError] = useState<string | null>(null);
   const navigate = useNavigate();
   const recordingLibrary = useRecordingLibrary();
+  const [editingTake, setEditingTake] = useState<LocalRecordingSession | null>(null);
+  const [importError, setImportError] = useState('');
+  const [importing, setImporting] = useState(false);
+  const importInput = useRef<HTMLInputElement>(null);
+
+  async function importRecording(file: File) {
+    if (importing) return;
+    setImportError('');
+    setImporting(true);
+    try {
+      validateImport(file);
+      const { probeRecording } = await import('../utils/transcriptProviders.ts');
+      const durationSeconds = await probeRecording(file, AbortSignal.timeout(60_000));
+      const video = file.type.startsWith('video/') || /\.(mp4|mov)$/i.test(file.name);
+      const session = await recordingLibrary.saveSession({
+        roomName: file.name.replace(/\.[^.]+$/, '').slice(0, 120) || 'Imported recording',
+        durationSeconds,
+        files: [{ blob: file, label: video ? 'Video' : 'Audio', fileName: file.name, kind: video ? 'program' : 'audio' }],
+      });
+      setEditingTake(session);
+    } catch (reason) {
+      setImportError(reason instanceof DOMException && reason.name === 'QuotaExceededError'
+        ? 'This browser has insufficient space for a copy. Free space or choose a smaller file.'
+        : reason instanceof Error && reason.name === 'Error' ? reason.message
+          : 'Choose a playable file with an audio track. Your original file is unchanged.');
+    } finally { setImporting(false); }
+  }
   const workspaceImportInputRef = useRef<HTMLInputElement | null>(null);
   const lastAccountWorkspaceStudioCatalogSyncKey = useRef('');
   const missingRecordingCatalogRoomsRef = useRef(new Set<string>());
@@ -1519,6 +1553,17 @@ export function HomePage() {
         <main id="workspace-main" className="workspace-main">
           <div className="workspace-page-heading">
             <h1>{viewTitles[workspaceView]}</h1>
+            {TRANSCRIPT_WORKSPACE && workspaceView === 'recordings' && <>
+              <input hidden type="file" aria-label="Choose media to import" ref={importInput}
+                accept=".mp4,.mov,.mp3,.wav,.m4a,.webm,.flac,.ogg" onChange={event => {
+                  const file = event.currentTarget.files?.[0];
+                  event.currentTarget.value = '';
+                  if (file) void importRecording(file);
+                }} />
+              <button className="workspace-primary" disabled={importing} onClick={() => importInput.current?.click()}>
+                <StudioIcon name="plus" />{importing ? 'Checking media…' : 'Import media'}
+              </button>
+            </>}
             {workspaceView === 'studios' && (
               <button className="workspace-primary" onClick={() => setShowCreate(true)}><StudioIcon name="plus" />Create studio</button>
             )}
@@ -1879,10 +1924,18 @@ export function HomePage() {
 
 <p className="section-footnote">Keep a production roster and generate call sheets from your studio's actions.</p>
             </section>}
+          {TRANSCRIPT_WORKSPACE && editingTake && <Suspense fallback={<p role="status">Opening transcript…</p>}>
+            <LibraryTranscript key={editingTake.id} session={editingTake} loadFiles={recordingLibrary.loadFiles}
+              fromLibrary captionStyle={{ fontFamily: 'Inter, Arial, sans-serif', accentColor: '#facc15' }}
+              onDownload={downloadLibraryFile} onClose={() => setEditingTake(null)} />
+          </Suspense>}
           {workspaceView === 'recordings' && <section className="workspace-surface">
+            {TRANSCRIPT_WORKSPACE && importError && <p className="workspace-alert" role="alert">{importError}</p>}
             <RecordingRecoveryNotice onRecovered={recordingLibrary.refresh} emptyState={
               !recordingLibrary.isLoading && !serverRecordingCatalogLoading && recentRecordings.length === 0
-                ? <p className="workspace-empty">Record a session in your studio to see it here.</p>
+                ? <p className="workspace-empty">{TRANSCRIPT_WORKSPACE
+                  ? 'Record a session or import media to create a transcript. Imported files stay in this browser.'
+                  : 'Record a session in your studio to see it here.'}</p>
                 : null
             } />
             {recordingLibrary.isLoading || serverRecordingCatalogLoading ? (
@@ -1915,6 +1968,10 @@ export function HomePage() {
                             <button className="workspace-secondary" onClick={() => void copyRecordingMp4ShareLink(session)}>Copy video link</button>
                           </>}
                           {local && <>
+                            {TRANSCRIPT_WORKSPACE && <button className="workspace-secondary" onClick={() => {
+                              const take = recordingLibrary.sessions.find(item => item.id === session.id);
+                              if (take) setEditingTake(take);
+                            }}>Edit transcript</button>}
                             <button className="workspace-secondary" onClick={() => void downloadLocalRecording(session)} disabled={folderSaving || downloadingRecordingId !== null}>
                               {downloadingRecordingId === session.id ? 'Working…' : 'Download tracks'}
                             </button>

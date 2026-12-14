@@ -35,6 +35,9 @@ export function useTranscriptionJob() {
     file: RecordingTranscriptionSourceFile,
     language: string | undefined
   ): Promise<RecordingTranscriptionResult | null> => {
+    if (settings.engine === 'cloud' && !window.confirm(
+      'Send the audio from this track through Studio to OpenAI? API charges may apply. Only continue if you have permission.'
+    )) return null;
     controllerRef.current?.abort();
     const controller = new AbortController();
     controllerRef.current = controller;
@@ -43,6 +46,7 @@ export function useTranscriptionJob() {
       return await requestRecordingTranscription(file, {
         language,
         engine: settings.engine,
+        audioOnly: true,
         model: settings.model,
         signal: controller.signal,
         onProgress: (update) => {

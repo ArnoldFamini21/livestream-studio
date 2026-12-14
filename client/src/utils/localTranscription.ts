@@ -32,6 +32,8 @@ export interface TranscriptionProgress {
 
 export interface LocalTranscriptionOptions {
   model?: BrowserWhisperModelId;
+  preferWebGpu?: boolean;
+  verbatim?: boolean;
   language?: string;
   signal?: AbortSignal;
   onProgress?: (progress: TranscriptionProgress) => void;
@@ -90,7 +92,14 @@ export async function transcribeRecordingLocally(blob: Blob, options: LocalTrans
 
   onProgress?.({ phase: 'preparing', fraction: 0, detail: 'Reading the audio track' });
   const reader = await (options.openReader || openAudioWindowReader)(blob);
-  const worker = (options.createWorker || createDefaultWorker)();
+  let worker: TranscriptionWorkerLike;
+  try {
+    signal?.throwIfAborted();
+    worker = (options.createWorker || createDefaultWorker)();
+  } catch (error) {
+    reader.close();
+    throw error;
+  }
   let nextRequestId = 1;
   const pending = new Map<number, { resolve: (value: WhisperWordChunk[]) => void; reject: (error: Error) => void }>();
   let loadSettled = false;
@@ -158,7 +167,7 @@ export async function transcribeRecordingLocally(blob: Blob, options: LocalTrans
 
   try {
     onProgress?.({ phase: 'loading-model', fraction: 0, detail: 'Loading the speech model' });
-    worker.postMessage({ type: 'load', repo: model.repo, preferWebGpu: true });
+    worker.postMessage({ type: 'load', repo: model.repo, preferWebGpu: options.preferWebGpu !== false });
     const device = await loaded;
 
     const windows = planTranscriptionWindows(reader.durationSeconds);
@@ -169,7 +178,7 @@ export async function transcribeRecordingLocally(blob: Blob, options: LocalTrans
       if (signal?.aborted) throw abortError();
       const audio = await reader.readWindow(window.startSeconds, window.endSeconds);
       if (audio.length > 0 && !isSilentWindow(audio)) {
-        perWindow.push(mapWindowWords(window, await transcribeWindow(audio)));
+        perWindow.push(mapWindowWords(window, await transcribeWindow(audio), options.verbatim));
       }
       onProgress?.({
         phase: 'transcribing',
@@ -177,7 +186,7 @@ export async function transcribeRecordingLocally(blob: Blob, options: LocalTrans
         detail: describeTranscriptionProgress(window, windows, reader.durationSeconds, Date.now() - startedAt, device),
       });
     }
-    const words = stitchTranscriptWords(perWindow);
+    const words = stitchTranscriptWords(perWindow, options.verbatim);
     const text = buildTranscriptTextFromWords(words);
     if (!text) throw new Error('No speech was found in this track.');
     return {
