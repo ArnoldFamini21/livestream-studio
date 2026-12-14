@@ -183,9 +183,10 @@ function installObserver({ folder, useVp8Fallback, h264MimeType, programMimeType
       chunkChecksums: [],
     };
     state.recorders.push(row);
-    recorder.addEventListener("studio-recording-camera-source", ({ detail: { camera, mode } }) => {
-      row.cameraSource = { trackId: camera.id, mode };
+    recorder.addEventListener("studio-recording-camera-source", ({ detail: { camera, deliveryTrack = camera, mode } }) => {
+      row.cameraSource = { trackId: camera.id, deliveryTrackId: deliveryTrack.id, mode };
       state.recorderTracks.push({ recorderId: row.id, track: camera });
+      if (deliveryTrack !== camera) state.recorderTracks.push({ recorderId: row.id, track: deliveryTrack });
     });
     // Marks place recorder calls on the Chromium trace clock (SOAK_TRACE).
     const video = row.settings.find(track => track.kind === "video");
@@ -613,6 +614,20 @@ try {
     await guest.getByRole("region", { name: "Broadcast canvas", exact: true })
       .getByRole("group", { name: `Video feed: ${name} (you)`, exact: true }).waitFor();
   }
+  // A staged tile can mount before a device has delivered a single picture.
+  // Verify that every local preview plays before timing the complete take.
+  // Cold-device readiness has separate coverage in the direct camera tests.
+  result.previewReady = await Promise.all(pages.map(async (page, index) => {
+    const label = `Video feed: ${seatNames[index]} (you)`;
+    const preview = await page.waitForFunction(label => {
+      const el = [...document.querySelectorAll('[role="group"]')].find(group => group.getAttribute('aria-label') === label)?.querySelector('video');
+      if (!el || el.paused || el.readyState < 2 || !el.videoWidth || !el.videoHeight || el.currentTime < 0.1) return false;
+      const [camera] = el.srcObject?.getVideoTracks?.() ?? [];
+      if (!camera?.enabled || camera.muted || camera.readyState !== 'live') return false;
+      return { label, width: el.videoWidth, height: el.videoHeight, seconds: el.currentTime };
+    }, label, { timeout: 60_000, polling: 200 });
+    try { return await preview.jsonValue(); } finally { await preview.dispose(); }
+  }));
   await host.getByRole("button", { name: "More tools", exact: true }).click();
   await host.getByRole("button", { name: "Recordings", exact: true }).click();
   const destination = host.getByRole("region", { name: "Recording destination", exact: true });

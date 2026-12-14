@@ -15,7 +15,7 @@ import { useStudioBrandingShare } from '../hooks/useStudioBrandingShare.ts';
 import { assertMediaLibraryCapacity, getMediaBatchFailureMessage, getMediaFilePreparationError, getPersistableMediaAssets, normalizeMediaAssetUrl, probeMediaAsset } from '../utils/mediaPreparation.ts';
 import { deleteStoredMediaAsset, isStorableUploadedMediaAsset, loadStoredMediaAssets, mergeRestoredMediaAssets, saveStoredMediaAsset } from '../utils/mediaAssetStore.ts';
 import { getAutoGridColumnCount, getPresentingView, getPresentingViewLayout, isPresentingViewDisabled, isStudioLayoutDisabled, normalizeMediaShareLayout, getPresentingViewLabel, PRESENTING_VIEWS, STUDIO_LAYOUT_LABELS, STUDIO_LAYOUT_PRESET_ORDER, type PresentingView } from '../utils/layoutPresets.ts';
-import { shouldRunCompositor } from '../utils/compositorDemand.ts';
+import { programDrawRate } from '../utils/compositorDemand.ts';
 import '../styles/studio-chrome.css';
 import '../styles/transcript-cleanup.css';
 import { lazy, Suspense, useEffect, useRef, useState, useCallback, useLayoutEffect, useMemo, useSyncExternalStore } from 'react';
@@ -254,6 +254,7 @@ import { getRecordingFileExtension } from '../utils/recordingMimeTypes.ts';
 import { syncRecordingCatalogEntry } from '../utils/recordingCatalog.ts';
 import {
   downloadRtmpBackupRecording,
+  liveBackupWarning,
   pollRtmpBackupRecording,
   requestRtmpBackupDownloadLink,
 } from '../utils/rtmpBackupRecording.ts';
@@ -659,7 +660,8 @@ function formatFileSize(bytes: number | undefined): string {
 function getLiveBackupNoticeText(backup: RtmpRelayBackupRecordingPayload | null): string {
   if (!backup) return '';
   if (backup.status === 'disabled') return 'Server backup recording is disabled on this media server.';
-  if (backup.status === 'recording') return 'Server backup recording is active.';
+  const warning = liveBackupWarning(backup);
+  if (backup.status === 'recording') return warning || 'Server backup recording is active.';
   if (backup.status === 'finalizing') return 'Server backup recording is finalizing.';
   if (backup.status === 'ready') {
     const size = formatFileSize(backup.sizeBytes);
@@ -670,6 +672,7 @@ function getLiveBackupNoticeText(backup: RtmpRelayBackupRecordingPayload | null)
         : backup.storageStatus === 'failed'
           ? ' The cloud copy failed, so download it before the server restarts.'
           : '';
+    if (warning) return `${warning}${storage}`;
     return `Server backup recording is ready${size ? ` (${size})` : ''}.${storage}`;
   }
   return backup.error ? `Server backup recording failed: ${backup.error}` : 'Server backup recording failed.';
@@ -1420,7 +1423,7 @@ export function StudioRoom() {
     updateAudioProcessing,
     updateVideoQuality,
     onAudioOutputDeviceChange,
-  } = useMediaDevices(cameraOnly, usePacedCameraRecording || useFlushableOpusRecording ? broadcastAudioBus.getContext : undefined);
+  } = useMediaDevices(cameraOnly, usePacedCameraRecording || useFlushableOpusRecording ? broadcastAudioBus.getContext : undefined, useFlushableOpusRecording);
   useEffect(() => {
     if (useFlushableOpusRecording && rawLocalStream?.getVideoTracks().some(track => track.readyState === 'live')) {
       void warmRecordingH264Encoder();
@@ -2120,35 +2123,7 @@ export function StudioRoom() {
     chatOverlay: compositorChatOverlay,
     widgetCaptureSources: widgetTabCapture.sourcesRef,
   };
-  const { compositeStreamRef, compositeCanvasRef, waitForProgramFrames } = useCompositor({
-    ...composition,
-    containerRef: stageRef,
-    isActive: programRecordingPreparing || shouldRunCompositor({ live: isLive || testStreamOnAir, mixRecording: isRecording && !programRecordingFinalizing, localRecording: isLocalRecording && !localRecordingFinalizing, programReturn: programReturnDemand.video }),
-    orientation: broadcastOrientation,
-  });
-
-  // The program return (640x360, 15 fps, ~500 kbps) to backstage guests, and
-  // to on-stage guests while a clip or document is on the program.
-  const programReturnSource = useProgramReturnFeed({
-    enabled: programReturnDemand.video,
-    audioWanted: programReturnDemand.audio,
-    compositeCanvasRef,
-    acquireAudio: programReturnAudioMix.acquire,
-  });
-  const programReturnRoutingRef = useRef({ participants, stageNeedsVideo: stageMirrorNeedsVideo });
-  programReturnRoutingRef.current = { participants, stageNeedsVideo: stageMirrorNeedsVideo };
-  useEffect(() => {
-    setProgramReturnRouting((participantId) => getProgramReturnRoute(
-      programReturnRoutingRef.current.participants.get(participantId),
-      { stageNeedsVideo: programReturnRoutingRef.current.stageNeedsVideo },
-    ));
-    void setProgramReturnSource(programReturnSource);
-  }, [participants, programReturnSource, setProgramReturnRouting, setProgramReturnSource, stageMirrorNeedsVideo]);
-  // Guests: the program return the stage owner sends us, if any.
-  const programReturnStream = useMemo(
-    () => pickProgramReturnStream(remoteProgramReturnStreams, stageOwnerId),
-    [remoteProgramReturnStreams, stageOwnerId]
-  );
+  const compositeStreamRef = useRef<MediaStream | null>(null);
 
   const handleLogoPointerDown = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
     if (!canUseOperatorControls || !stageRef.current) return;
@@ -2261,6 +2236,47 @@ export function StudioRoom() {
     checkProgramAudio: soundGuard.checkProgramAudio,
     onMediaStall: soundGuard.onMediaStall,
   });
+  // isLive is shared with guests. The relay status belongs to this tab.
+  const drawRate = programDrawRate({
+    relayStatus: relayStats.status,
+    startingHere: (isStartingLive && isLive) || testStreamOnAir,
+    preparingRecording: programRecordingPreparing,
+    mixRecording: isRecording && !programRecordingFinalizing,
+    localRecording: isLocalRecording && !localRecordingFinalizing,
+    programReturn: programReturnDemand.video,
+  });
+  const { compositeCanvasRef, waitForProgramFrames } = useCompositor({
+    ...composition,
+    containerRef: stageRef,
+    outputStreamRef: compositeStreamRef,
+    isActive: drawRate > 0,
+    drawRate,
+    orientation: broadcastOrientation,
+  });
+
+  // The program return (640x360, 15 fps, ~500 kbps) to backstage guests, and
+  // to on-stage guests while a clip or document is on the program.
+  const programReturnSource = useProgramReturnFeed({
+    enabled: programReturnDemand.video,
+    audioWanted: programReturnDemand.audio,
+    compositeCanvasRef,
+    acquireAudio: programReturnAudioMix.acquire,
+  });
+  const programReturnRoutingRef = useRef({ participants, stageNeedsVideo: stageMirrorNeedsVideo });
+  programReturnRoutingRef.current = { participants, stageNeedsVideo: stageMirrorNeedsVideo };
+  useEffect(() => {
+    setProgramReturnRouting((participantId) => getProgramReturnRoute(
+      programReturnRoutingRef.current.participants.get(participantId),
+      { stageNeedsVideo: programReturnRoutingRef.current.stageNeedsVideo },
+    ));
+    void setProgramReturnSource(programReturnSource);
+  }, [participants, programReturnSource, setProgramReturnRouting, setProgramReturnSource, stageMirrorNeedsVideo]);
+  // Guests: the program return the stage owner sends us, if any.
+  const programReturnStream = useMemo(
+    () => pickProgramReturnStream(remoteProgramReturnStreams, stageOwnerId),
+    [remoteProgramReturnStreams, stageOwnerId]
+  );
+
   const stopRelay = useCallback(() => {
     stopSecondaryRelay();
     stopPrimaryRelay();
@@ -2285,8 +2301,16 @@ export function StudioRoom() {
   const relayActiveRef = useRef(false);
   relayActiveRef.current = relayStats.status === 'connecting' || relayStats.status === 'live';
 
+  const lastBackupWarning = useRef('');
   useEffect(() => {
-    if (relayBackupRecording) setLiveBackupRecording(relayBackupRecording);
+    if (!relayBackupRecording) return;
+    setLiveBackupRecording(relayBackupRecording);
+    const warning = liveBackupWarning(relayBackupRecording);
+    if (!warning) return;
+    const key = `${relayBackupRecording.backupId}/${relayBackupRecording.partialReason}`;
+    if (lastBackupWarning.current === key) return;
+    lastBackupWarning.current = key;
+    addToastRef.current(warning, 'warning');
   }, [relayBackupRecording]);
 
   // The host shares branding; the logo and a custom background picture are
@@ -5172,7 +5196,7 @@ export function StudioRoom() {
 
   // The relay socket closes when the stream stops, so the cloud copy's
   // progress is followed by polling (a long backup can take minutes).
-  const followLiveBackupStorage = useCallback(async (backupId: string) => {
+  const followLiveBackupStorage = useCallback(async (backupId: string, waitForFile = false) => {
     if (!roomId) return;
     const deadline = Date.now() + 20 * 60_000;
     while (Date.now() < deadline) {
@@ -5182,13 +5206,14 @@ export function StudioRoom() {
         const latest = await pollRtmpBackupRecording({
           token,
           roomId,
-          waitForStorage: true,
+          waitForStorage: !waitForFile,
           intervalMs: 5_000,
           timeoutMs: 4 * 60_000,
         });
         if (!latest || latest.backupId !== backupId) return;
         setLiveBackupRecording((current) => (current?.backupId === backupId ? latest : current));
-        if (latest.storageStatus !== 'uploading') return;
+        waitForFile = latest.status === 'finalizing' || latest.status === 'recording';
+        if (!waitForFile && latest.storageStatus !== 'uploading') return;
       } catch {
         return;
       }
@@ -5214,8 +5239,9 @@ export function StudioRoom() {
       const backup = await pollRtmpBackupRecording({ token, roomId });
       if (backup) {
         setLiveBackupRecording(backup);
-        if (backup.status === 'ready' && backup.storageStatus === 'uploading') {
-          void followLiveBackupStorage(backup.backupId);
+        const pending = backup.status === 'finalizing' || backup.status === 'recording';
+        if (pending || (backup.status === 'ready' && backup.storageStatus === 'uploading')) {
+          void followLiveBackupStorage(backup.backupId, pending);
         }
       } else {
         setLiveBackupRecording({

@@ -1,5 +1,5 @@
 import type { AudioEncodingConfig, AudioSample } from 'mediabunny';
-import { copyRecordingAudioSuffix, preStartFrameCount } from './recordingAudioCut.ts';
+import { copyRecordingAudioRange, preStartFrameCount } from './recordingAudioCut.ts';
 
 type Library = Pick<typeof import('mediabunny'), 'AudioSample' | 'AudioSampleSource'>;
 type AudioProcessor = new (options: { track: MediaStreamTrack; maxBufferSize: number }) => { readable: ReadableStream<AudioData> };
@@ -70,7 +70,7 @@ export function createRecordingDeviceAudioSource(track: MediaStreamTrack, config
         const retainedMs = rawMs + firstFrame * 1000 / block.sampleRate;
         const stampMs = Math.max(activeFromMs, retainedMs + offsetMs) - startedAt - pausedMs;
         await ready;
-        if (firstFrame) pcm = copyRecordingAudioSuffix(block, firstFrame);
+        if (firstFrame) pcm = copyRecordingAudioRange(block, firstFrame);
         sample = new library.AudioSample(pcm);
         sample.setTimestamp(Math.max(0, stampMs) / 1000);
         await source.add(sample);

@@ -28,13 +28,17 @@ export function installFrameWitness() {
   };
   const context = CanvasRenderingContext2D.prototype;
   const fillRect = context.fillRect;
-  function mark(ctx, state, source) {
-    const id = ++state.counter;
-    const now = performance.now();
+  function markerBits(id) {
     const bits = [0, 1, 1, 0];
     for (const value of [id, ~id]) {
       for (let bit = 15; bit >= 0; --bit) bits.push((value >>> bit) & 1);
     }
+    return bits;
+  }
+  function mark(ctx, state, source) {
+    const id = ++state.counter;
+    const now = performance.now();
+    const bits = markerBits(id);
     ctx.save();
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.globalAlpha = 1;
@@ -51,6 +55,44 @@ export function installFrameWitness() {
     }
     ctx.restore();
     append(state.frames, { id, paintMs: now, sourceUs: source?.timestamp ?? null, durationUs: source?.duration ?? null });
+  }
+  // In the native-format path, stamp the independent camera copy just
+  // before it becomes a VideoFrame. No extra camera read or synthetic draw.
+  const Generator = window.MediaStreamTrackGenerator;
+  const cameras = new Map();
+  if (Generator) window.MediaStreamTrackGenerator = new Proxy(Generator, {
+    construct(target, args, newTarget) {
+      const track = Reflect.construct(target, args, newTarget);
+      if (track.kind === 'video') {
+        const state = { kind: 'iso', counter: 0, frames: [] };
+        cameras.set(track, state);
+        tracks.set(track.id, state);
+      }
+      return track;
+    },
+  });
+  function markPlane(source, init) {
+    if (!(source instanceof ArrayBuffer) || !['NV12', 'I420'].includes(init?.format)
+        || init.codedWidth !== 1280 || init.codedHeight !== 720 || !init.layout) return;
+    const active = [...cameras].filter(([track]) => track.readyState === 'live');
+    if (active.length !== 1) return;
+    const state = active[0][1];
+    const id = ++state.counter;
+    const bits = markerBits(id);
+    const pixels = new Uint8Array(source);
+    const [y, ...chroma] = init.layout;
+    for (let row = 8; row < 20; row++) {
+      const line = y.offset + row * y.stride + 8;
+      for (let i = 0; i < bits.length; i++) pixels.fill(bits[i] ? 235 : 16, line + 6 * i, line + 6 * (i + 1));
+    }
+    for (const plane of chroma) {
+      const factor = init.format === 'NV12' ? 1 : 2;
+      for (let row = 4; row < 10; row++) {
+        const offset = plane.offset + row * plane.stride;
+        pixels.fill(128, offset + 8 / factor, offset + 224 / factor);
+      }
+    }
+    append(state.frames, { id, paintMs: performance.now(), sourceUs: init.timestamp, durationUs: init.duration ?? null });
   }
   const drawImage = context.drawImage;
   const NativeFrame = window.VideoFrame;
@@ -80,7 +122,8 @@ export function installFrameWitness() {
   // the same marker. A native VideoFrame still owns the actual media snapshot.
   window.VideoFrame = new Proxy(NativeFrame, {
     construct(target, args, newTarget) {
-      const [source] = args;
+      const [source, init] = args;
+      markPlane(source, init);
       const state = canvases.get(source);
       if (state?.kind === 'program' && state.queued) finishProgramPaint(source.getContext('2d'), state);
       return Reflect.construct(target, args, newTarget);

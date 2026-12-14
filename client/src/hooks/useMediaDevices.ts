@@ -9,6 +9,7 @@ import {
   createEnhancedAudioStream,
   type EnhancedAudioStream,
 } from '../utils/audioEnhancement.ts';
+import { openDeviceCameraBridge } from '../utils/deviceCameraBridge.ts';
 import { replaceFallbackMediaTrack } from '../utils/mediaDeviceFallback.ts';
 import {
   createMediaAccessProblem,
@@ -61,7 +62,7 @@ function liveTrackCount(stream: MediaStream | null): number {
   return stream ? stream.getTracks().filter((track) => track.readyState === 'live').length : 0;
 }
 
-export function useMediaDevices(cameraOnly = false, getProgramContext?: () => AudioContext) {
+export function useMediaDevices(cameraOnly = false, getProgramContext?: () => AudioContext, isolateCamera = false) {
   const programContext = useRef(getProgramContext);
   programContext.current = getProgramContext;
   const [localStream, setLocalStream] = useState<MediaStream | null>(null);
@@ -107,13 +108,29 @@ export function useMediaDevices(cameraOnly = false, getProgramContext?: () => Au
     });
   }, []);
 
+  const cameraBridge = useRef<ReturnType<typeof openDeviceCameraBridge>>(null);
+  const failedCamera = useRef<MediaStreamTrack | null>(null);
   const publishStreamUpdate = useCallback(() => {
-    if (!streamRef.current) {
-      setLocalStream(null);
-      return;
+    const input = streamRef.current;
+    const camera = input?.getVideoTracks()[0];
+    if (cameraBridge.current && cameraBridge.current.device !== camera) {
+      cameraBridge.current.stop();
+      cameraBridge.current = null;
     }
-    setLocalStream(new MediaStream(streamRef.current.getTracks()));
-  }, []);
+    if (!input) { setLocalStream(null); return null; }
+    if (isolateCamera && camera && !cameraBridge.current && failedCamera.current !== camera) {
+      cameraBridge.current = openDeviceCameraBridge(camera, () => {
+        if (cameraBridge.current?.device !== camera || streamRef.current?.getVideoTracks()[0] !== camera) return;
+        cameraBridge.current = null;
+        failedCamera.current = camera;
+        setLocalStream(new MediaStream(streamRef.current.getTracks()));
+      });
+    }
+    const output = cameraBridge.current?.output;
+    const published = new MediaStream(input.getTracks().map(track => track === camera && output ? output : track));
+    setLocalStream(published);
+    return published;
+  }, [isolateCamera]);
 
   const cleanupEnhancedAudio = useCallback((options: { stopSource?: boolean } = {}) => {
     enhancedAudioRef.current?.cleanup(options);
@@ -122,6 +139,9 @@ export function useMediaDevices(cameraOnly = false, getProgramContext?: () => Au
 
   const stopCurrentStream = useCallback(() => {
     cleanupEnhancedAudio({ stopSource: true });
+    cameraBridge.current?.stop();
+    cameraBridge.current = null;
+    failedCamera.current = null;
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((track) => track.stop());
       streamRef.current = null;
@@ -332,7 +352,7 @@ export function useMediaDevices(cameraOnly = false, getProgramContext?: () => Au
 
       // Apply privacy choices before the stream can be rendered or published.
       streamRef.current = stream;
-      setLocalStream(stream);
+      const published = publishStreamUpdate();
       await enumerateDevices();
 
       if (activeAudioTrack) {
@@ -360,7 +380,7 @@ export function useMediaDevices(cameraOnly = false, getProgramContext?: () => Au
         };
       }
 
-      return stream;
+      return published;
     } catch (err) {
       // Bug fix #14: Differentiate getUserMedia errors with specific messages
       let message: string;
@@ -393,7 +413,7 @@ export function useMediaDevices(cameraOnly = false, getProgramContext?: () => Au
       console.error('Media device error:', err);
       return null;
     }
-  }, [cameraOnly, enumerateDevices, preferredCameraKey, setErrorProblem, stopCurrentStream]);
+  }, [cameraOnly, enumerateDevices, preferredCameraKey, publishStreamUpdate, setErrorProblem, stopCurrentStream]);
 
   /**
    * Add a camera or microphone track that is missing (blocked earlier, busy,
@@ -632,13 +652,13 @@ export function useMediaDevices(cameraOnly = false, getProgramContext?: () => Au
       };
 
       streamRef.current.addTrack(newVideoTrack);
-      publishStreamUpdate();
+      const published = publishStreamUpdate();
       setSelectedVideoDeviceId(deviceId);
       localStorage.setItem(preferredCameraKey, deviceId);
       setError(null);
       setErrorProblem(null);
 
-      return newVideoTrack;
+      return published?.getVideoTracks()[0] ?? null;
     } catch (err) {
       console.error('Failed to switch video device:', err);
       setError('Failed to switch camera. The selected device may be unavailable.');
@@ -684,6 +704,7 @@ export function useMediaDevices(cameraOnly = false, getProgramContext?: () => Au
     const videoTrack = streamRef.current?.getVideoTracks()[0];
     if (videoTrack) {
       videoTrack.enabled = enabled;
+      cameraBridge.current?.setEnabled();
       setVideoEnabled(videoTrack.enabled);
       return videoTrack.enabled;
     }

@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type {
   RtmpRelayAudioConfig,
+  RtmpRelayBackupPartialReason,
   RtmpRelayVideoConfig,
   RtmpRelayVideoMode,
 } from '@studio/shared';
@@ -35,6 +36,7 @@ export interface LiveBackupRecording {
   stoppedAt?: string;
   status: LiveBackupRecordingStatus;
   sizeBytes?: number;
+  partialReason?: RtmpRelayBackupPartialReason;
   error?: string;
   storageStatus?: LiveBackupStorageStatus;
   /** Object key of the MP4 once it is in storage. */
@@ -50,6 +52,7 @@ export interface LiveBackupRecordingPublicStatus {
   stoppedAt?: string;
   status: LiveBackupRecordingPublicStatusValue;
   sizeBytes?: number;
+  partialReason?: RtmpRelayBackupPartialReason;
   downloadPath?: string;
   error?: string;
   storageStatus?: LiveBackupStorageStatus;
@@ -164,6 +167,16 @@ export async function refreshLiveBackupSize(recording: LiveBackupRecording): Pro
   return recording;
 }
 
+/** FFmpeg -fs can stop with exit code zero while the studio is still live.
+ * Retain the playable download, and carry the warning through cloud recovery.
+ * A normal Stop always moves the backup to finalizing before closing stdin. */
+export function markLiveBackupReady(recording: LiveBackupRecording, maxBytes: number): void {
+  if (recording.status === 'recording') {
+    recording.partialReason = (recording.sizeBytes ?? 0) >= maxBytes ? 'size-limit' : 'ended-early';
+  }
+  recording.status = 'ready';
+}
+
 export function toLiveBackupPublicStatus(recording: LiveBackupRecording): LiveBackupRecordingPublicStatus {
   return {
     backupId: recording.backupId,
@@ -172,6 +185,7 @@ export function toLiveBackupPublicStatus(recording: LiveBackupRecording): LiveBa
     startedAt: recording.startedAt,
     ...(recording.stoppedAt ? { stoppedAt: recording.stoppedAt } : {}),
     status: recording.status,
+    ...(recording.partialReason ? { partialReason: recording.partialReason } : {}),
     ...(recording.sizeBytes !== undefined ? { sizeBytes: recording.sizeBytes } : {}),
     ...(recording.status === 'ready' ? { downloadPath: `/rtmp/backups/${encodeURIComponent(recording.backupId)}/download` } : {}),
     ...(recording.error ? { error: recording.error } : {}),
@@ -187,6 +201,7 @@ export interface StoredLiveBackupRecord {
   startedAt: string;
   stoppedAt?: string;
   sizeBytes?: number;
+  partialReason?: RtmpRelayBackupPartialReason;
   storageKey: string;
 }
 
@@ -197,6 +212,7 @@ export function toStoredLiveBackupRecord(recording: LiveBackupRecording, storage
     fileName: recording.fileName,
     startedAt: recording.startedAt,
     ...(recording.stoppedAt ? { stoppedAt: recording.stoppedAt } : {}),
+    ...(recording.partialReason ? { partialReason: recording.partialReason } : {}),
     ...(recording.sizeBytes !== undefined ? { sizeBytes: recording.sizeBytes } : {}),
     storageKey,
   };
@@ -214,6 +230,8 @@ export function parseStoredLiveBackupRecord(text: string | null): StoredLiveBack
       fileName: value.fileName!,
       startedAt: value.startedAt!,
       ...(typeof value.stoppedAt === 'string' ? { stoppedAt: value.stoppedAt } : {}),
+      ...(value.partialReason === 'size-limit' || value.partialReason === 'gap' || value.partialReason === 'ended-early'
+        ? { partialReason: value.partialReason } : {}),
       ...(typeof value.sizeBytes === 'number' ? { sizeBytes: value.sizeBytes } : {}),
       storageKey: value.storageKey!,
     };
@@ -231,6 +249,7 @@ export function fromStoredLiveBackupRecord(record: StoredLiveBackupRecord, fileP
     filePath,
     startedAt: record.startedAt,
     ...(record.stoppedAt ? { stoppedAt: record.stoppedAt } : {}),
+    ...(record.partialReason ? { partialReason: record.partialReason } : {}),
     ...(record.sizeBytes !== undefined ? { sizeBytes: record.sizeBytes } : {}),
     status: 'ready',
     storageStatus: 'stored',

@@ -44,6 +44,7 @@ import {
   type ProgressiveUploadState,
   type ProgressiveUploadTrackCompletion,
 } from '../utils/progressiveRecordingUpload.ts';
+import { waitForCameraPaint } from '../utils/recordingPaintedVideoSource.ts';
 import { preparePacedCameraInput, preparePacedCameraRecorder } from '../utils/pacedCameraRecording.ts';
 import { reportClientError } from '../utils/clientErrorReporter.ts';
 import { prepareProgramHardwareRecorder, preparePrimaryRecordingRecorder, stopPrimaryRecording, useFlushableOpusRecording, usePacedCameraRecording, useProgramHardwareRecording, type PrimaryRecordingRecorder } from '../utils/primaryRecordingRecorder.ts';
@@ -693,7 +694,10 @@ export function useLocalRecording(roomName = 'Studio') {
           }
         }
         if (recorders.length === 0) return;
-        if (generation !== generationRef.current) {
+        const pendingPaints = recorders.filter(track => track.kind === 'iso')
+          .map(track => waitForCameraPaint(track.recorder)).filter(Boolean);
+        if (pendingPaints.length) await Promise.all(pendingPaints);
+        if (generation !== generationRef.current || stoppingRef.current) {
           await Promise.all(recorders.map(discardSingleRecorder));
           return;
         }
@@ -1086,6 +1090,10 @@ export function useLocalRecording(roomName = 'Studio') {
         try {
           const trackRecorder = await createTrackRecorder(source, Boolean(startOptionsRef.current?.enableWebCodecsSidecar), segmentIndex);
           if (!trackRecorder) { source.cleanup?.(); continue; }
+          if (trackRecorder.kind === 'iso' && pausedAtRef.current === null) {
+            const nextPaint = waitForCameraPaint(trackRecorder.recorder);
+            if (nextPaint) await nextPaint;
+          }
           if (generation !== generationRef.current || stoppingRef.current) {
             await discardSingleRecorder(trackRecorder);
             continue;

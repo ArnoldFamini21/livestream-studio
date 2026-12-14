@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { cloneRecordingMixTrack } from '../src/audio/recordingMixClock.ts';
-import { copyRecordingAudioSuffix, preStartFrameCount } from '../src/utils/recordingAudioCut.ts';
+import { copyRecordingAudioRange, preStartFrameCount } from '../src/utils/recordingAudioCut.ts';
 import { createRecordingMixedAudioSource } from '../src/utils/recordingMixedAudioSource.ts';
 
 type PcmInit = {
@@ -80,7 +80,7 @@ test('mixed program cuts only the proven pre-Start PCM frames and anchors all la
     assert.equal(preStartFrameCount(first as unknown as AudioData, raw / 1000 + 1 / 48), 1);
     assert.equal(preStartFrameCount(first as unknown as AudioData, Number.NaN), 0);
     assert.equal(preStartFrameCount(first as unknown as AudioData, raw / 1000 + 20), 480);
-    assert.throws(() => copyRecordingAudioSuffix(first as unknown as AudioData, 480), RangeError);
+    assert.throws(() => copyRecordingAudioRange(first as unknown as AudioData, 480), RangeError);
     const sent: { block: Pcm; timestamp: number }[] = [];
     class Sample {
       timestamp = 0;
@@ -124,5 +124,92 @@ test('mixed program cuts only the proven pre-Start PCM frames and anchors all la
       if (channels === 2) assert.ok(contents.includes(-9181) && contents.includes(-4352));
       if (omit) assert.equal(contents[0], 9181);
     }
+  }
+});
+
+test('Stop drains delayed pre-cut mix samples and cuts the crossing stereo block before its post-stop impulse', async t => {
+  let now = 1000;
+  t.mock.method(performance, 'now', () => now);
+  let controller!: ReadableStreamDefaultController<Pcm>;
+  let cancelled = false;
+  class Processor {
+    readable = new ReadableStream<Pcm>({
+      start(c) { controller = c; },
+      cancel() { cancelled = true; },
+    });
+  }
+  for (const [key, value] of Object.entries({ AudioData: Pcm, MediaStreamTrackProcessor: Processor })) {
+    const original = Object.getOwnPropertyDescriptor(globalThis, key);
+    Object.defineProperty(globalThis, key, { configurable: true, value });
+    t.after(() => { if (original) Object.defineProperty(globalThis, key, original); else Reflect.deleteProperty(globalThis, key); });
+  }
+  const sent: Sample[] = [];
+  class Sample {
+    time = 0;
+    constructor(readonly block: Pcm) {}
+    setTimestamp(time: number) { this.time = time; }
+    close() { this.block.close(); }
+  }
+  class Source { async add(sample: Sample) { sent.push(sample); } }
+  const library = { AudioSample: Sample, AudioSampleSource: Source } as unknown as Parameters<typeof createRecordingMixedAudioSource>[2];
+  const track = cloneRecordingMixTrack({ clone: () => ({}) } as MediaStreamTrack, {
+    state: 'running', getOutputTimestamp: () => ({ contextTime: 2, performanceTime: now - 1 }),
+  });
+  const mixed = createRecordingMixedAudioSource(track, { codec: 'opus', bitrate: 256000 }, library)!;
+  const enqueue = (ms: number) => {
+    const pcm = new Int16Array(960);
+    for (const [frame, impulse] of [[263, 9137], [264, 16498]]) {
+      pcm[frame] = impulse;
+      pcm[480 + frame] = -impulse;
+    }
+    const block = new Pcm({ sampleRate: 48_000, numberOfChannels: 2, numberOfFrames: 480, timestamp: ms * 1000,
+      format: 's16-planar', data: new Uint8Array(pcm.buffer) });
+    controller.enqueue(block);
+    return block;
+  };
+  mixed.start(seconds => seconds - 1, Promise.resolve());
+  now = 1017;
+  const first = enqueue(1000);
+  await new Promise(resolve => setImmediate(resolve));
+  now = 1085.5;
+  const finish = mixed.stop(now);
+  assert.equal(finish, mixed.stop(now + 100));
+  // As in the real rehearsal, the input's latest delivery was over 68ms
+  // before Stop. The next callback carries queued sound from before Stop.
+  now = 1097;
+  const late = Array.from({ length: 8 }, (_, index) => enqueue(1010 + index * 10));
+  await finish;
+  assert.ok(cancelled);
+  assert.equal(mixed.stats().framesDrainedAtStop, 7 * 480 + 264);
+  assert.equal(mixed.stats().stoppedAtMs, 1085.5);
+  assert.equal(sent.length, 9);
+  assert.equal(sent[0].block, first);
+  assert.deepEqual(sent.slice(1, -1).map(row => row.block), late.slice(0, -1));
+  const last = sent.at(-1)!;
+  assert.equal(last.time, 0.08);
+  assert.equal(last.block.numberOfFrames, 264);
+  assert.deepEqual(Array.from(last.block.samples.filter(x => x !== 0)), [9137, -9137]);
+  assert.ok([first, ...late, last.block].every(block => block.closed === 1));
+
+  for (const [reason, lateStamp] of [['post-cut', 2100], ['clock reset', 12], ['input stalled', null]] as const) {
+    await t.test(reason, async () => {
+      now = 2000;
+      cancelled = false;
+      sent.length = 0;
+      const next = createRecordingMixedAudioSource(track, { codec: 'opus', bitrate: 256000 }, library)!;
+      next.start(seconds => seconds - 2, Promise.resolve());
+      now = 2017;
+      const inTake = enqueue(2000);
+      await new Promise(resolve => setImmediate(resolve));
+      now = 2085.5;
+      const complete = next.stop();
+      now = 2110;
+      const excluded = lateStamp === null ? null : enqueue(lateStamp);
+      await complete;
+      assert.ok(cancelled);
+      assert.deepEqual(sent.map(sample => sample.block), [inTake]);
+      assert.equal(next.stats().framesDrainedAtStop, 0);
+      if (excluded) assert.equal(excluded.closed, 1);
+    });
   }
 });

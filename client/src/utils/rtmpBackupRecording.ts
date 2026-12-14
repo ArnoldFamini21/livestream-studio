@@ -1,6 +1,16 @@
 import type { RtmpRelayBackupRecordingPayload } from '@studio/shared';
 import { resolveMediaHttpUrl } from './apiClient.ts';
 
+export function liveBackupWarning(backup: RtmpRelayBackupRecordingPayload): string | null {
+  if (backup.status === 'disabled' || backup.status === 'error') return null;
+  switch (backup.partialReason) {
+    case 'size-limit': return 'The server backup stopped at its size limit. The file covers only part of the broadcast.';
+    case 'ended-early': return 'The server backup stopped early. The file covers only part of the broadcast.';
+    case 'gap': return 'The server backup fell behind. Some of the broadcast is missing from the file.';
+    default: return null;
+  }
+}
+
 const BACKUP_POLL_INTERVAL_MS = 1_500;
 const BACKUP_POLL_TIMEOUT_MS = 30_000;
 

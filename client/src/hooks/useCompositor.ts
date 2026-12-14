@@ -52,6 +52,7 @@ import {
   observeCompositorLayout,
 } from '../utils/compositorLayoutCache.ts';
 import { loadCanvasFonts } from '../utils/canvasFonts.ts';
+import { COMPOSITOR_FPS } from '../utils/compositorDemand.ts';
 import { getContextCanvasSize, getProgramCanvasSize } from '../utils/compositorCanvasSize.ts';
 import { drawStageBackground } from '../utils/compositorBackground.ts';
 import { DEFAULT_CANVAS_FONT_FAMILY } from '../utils/brandFonts.ts';
@@ -59,8 +60,6 @@ import { fitQuestionAuthorLabel } from '../utils/viewerQuestionLabel.ts';
 import { createOverlayQrCanvas, fitOverlayQr } from '../utils/overlayQr.ts';
 import { drawWidgetCaptureFrame, WIDGET_CAPTURE_ATTRIBUTE, type WidgetCaptureSources } from '../utils/widgetTabCapture.ts';
 
-/** The program's frame rate: the canvas stream and the draw timer. */
-const COMPOSITOR_FPS = 30;
 const PROGRAM_FRAME_WAIT_MS = 3_000;
 const PROGRAM_FRAME_MAX_INTERVAL_MS = 500;
 
@@ -157,6 +156,9 @@ async function waitForProgramCapture(track: MediaStreamTrack, signal: AbortSigna
 }
 
 export interface CompositorProps {
+  /** Keep a stable track available to the relay, including while drawing is idle. */
+  outputStreamRef?: React.MutableRefObject<MediaStream | null>;
+  drawRate?: number;
   containerRef: React.RefObject<HTMLDivElement>;
   /** The second program shares active media and playback with the primary stage. */
   mediaSourceRef?: React.RefObject<HTMLDivElement>;
@@ -289,7 +291,6 @@ function getAvatarColor(name: string): string {
   return AVATAR_COLORS[Math.abs(hash) % AVATAR_COLORS.length];
 }
 
-
 function getWidgetHost(url: string): string {
   try {
     return new URL(url).hostname.replace(/^www\./, '');
@@ -371,7 +372,6 @@ function getElementOpacity(element: Element | null): number {
   const value = Number.parseFloat(getComputedStyle(element).opacity);
   return Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : 1;
 }
-
 
 function drawRoundedRect(
   ctx: CanvasRenderingContext2D,
@@ -1253,6 +1253,8 @@ function drawStreamScreen(
 }
 
 export function useCompositor({
+  outputStreamRef,
+  drawRate = COMPOSITOR_FPS,
   containerRef,
   mediaSourceRef,
   outputSize,
@@ -1289,7 +1291,8 @@ export function useCompositor({
   ), [widgets]);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const notifyProgramPaint = useRef<(() => void) | null>(null);
-  const compositeStreamRef = useRef<MediaStream | null>(null);
+  const internalStreamRef = useRef<MediaStream | null>(null);
+  const compositeStreamRef = outputStreamRef ?? internalStreamRef;
   const logoImageRef = useRef<HTMLImageElement | null>(null);
   const backgroundImageRef = useRef<HTMLImageElement | null>(null);
   const activePresentationSlideImageRef = useRef<HTMLImageElement | null>(null);
@@ -1371,7 +1374,7 @@ export function useCompositor({
     compositeStreamRef.current = null;
     notifyProgramPaint.current = null;
     canvasRef.current = null;
-  }, []);
+  }, [compositeStreamRef]);
   useEffect(() => {
     // One canvas and one captured stream for the studio's lifetime: the relay,
     // recordings and the program return keep their track when the orientation
@@ -1395,7 +1398,7 @@ export function useCompositor({
       canvas.height = programSize.height;
     }
     layoutCacheRef.current.invalidate(performance.now());
-  }, [programSize]);
+  }, [programSize, compositeStreamRef]);
 
   const drawLoop = useCallback(() => {
     if (!canvasRef.current || !containerRef.current) return;
@@ -1658,21 +1661,21 @@ export function useCompositor({
       });
     }
     return true;
-  }, [containerRef, mediaSourceRef, banners, lowerThirds, timers, tickers, widgets, qrOverlays, activeMedia, activeMediaSlideIndex, highlightedComment, highlightedQA, highlightedPoll, floatingReactions, caption, stageBackground, brandColor, logoPlacement, logoPosition, logoSize, logoOpacity, streamScreen, sceneTransition, brandFontFamily, chatOverlay, widgetCaptureSources]);
+  }, [containerRef, compositeStreamRef, mediaSourceRef, banners, lowerThirds, timers, tickers, widgets, qrOverlays, activeMedia, activeMediaSlideIndex, highlightedComment, highlightedQA, highlightedPoll, floatingReactions, caption, stageBackground, brandColor, logoPlacement, logoPosition, logoSize, logoOpacity, streamScreen, sceneTransition, brandFontFamily, chatOverlay, widgetCaptureSources]);
 
   // Frames come from a worker timer at the output rate, not requestAnimationFrame,
   // so the stream and recording keep moving when the studio tab is hidden or covered.
   const drawLoopRef = useRef(drawLoop);
   drawLoopRef.current = drawLoop;
   useEffect(() => {
-    if (!isActive) return;
+    if (!isActive || drawRate <= 0) return;
     let cancelled = false;
     let ticker: ReturnType<typeof createFrameTicker> | null = null;
     // Canvas text falls back to Arial if drawn before Inter loads; wait for
     // the faces (bounded, so a missing font never holds the program back).
     void loadCanvasFonts().then(() => {
       if (cancelled) return;
-      ticker = createFrameTicker(COMPOSITOR_FPS, () => {
+      ticker = createFrameTicker(drawRate, () => {
         if (drawLoopRef.current()) notifyProgramPaint.current?.();
       });
     });
@@ -1680,7 +1683,7 @@ export function useCompositor({
       cancelled = true;
       ticker?.stop();
     };
-  }, [isActive]);
+  }, [drawRate, isActive]);
 
   // The cached stage plan is rebuilt while the stage layout changes.
   useEffect(() => {
