@@ -2,7 +2,7 @@
 
 Reviewed 14 December 2026 against main at `787952a`. The capture experiment in PR 383 has its own release process. It is outside this branch.
 
-## Current paths
+## Paths on main
 
 ```mermaid
 flowchart LR
@@ -39,4 +39,10 @@ flowchart LR
 | Limits | Very large components (`StudioRoom` over 10k lines, `RecordingPanel` over 6k), signal and media processes, provider-specific model downloads, host tokens, temporary files and server budgets make broad changes risky. | Lazy-load the new workflow. Protect existing signed media access, FFmpeg scheduling, recording cadence, guest transfer, source data and live route boundaries. |
 | Security | Initial production npm audit reported three high entries across react-router, its DOM wrapper and ws. Static BrowserRouter use differs from server rendering, but ws is a direct server dependency. | Update within supported majors, rerun audit, test SSR-independent navigation and sockets. See [security](SECURITY.md). |
 
-Initial `npm test` with Node 22.19 and FFmpeg 8.1 passed 2,863 tests with two skips. This describes the local baseline, not the production system. Some existing browser tests seed transcript data and verify editing. They do not establish real speech recognition. See [the integration plan](AI_INTEGRATION_PLAN.md) and [test evidence](TESTING.md).
+Initial `npm test` with Node 22.19 and FFmpeg 8.1 passed 2,863 tests with two skips. This is a local baseline. Production configuration requires separate verification. Some existing browser tests seed transcript data and verify editing. They do not establish real speech recognition. See [the integration plan](AI_INTEGRATION_PLAN.md) and [test evidence](TESTING.md).
+
+## Workspace changes since the baseline
+
+[The implementation report](IMPLEMENTATION_REPORT.md) records the development evidence. The [integration plan](AI_INTEGRATION_PLAN.md) maps the new provider paths. Browser library version 2 remains the source of local projects. The new paid API routes have independent enablement, consent and owner checks. Registration alone does not verify the address. An optional PostgreSQL ledger saves only estimated amounts, months and opaque request digests. Legacy AI endpoints continue to use their existing policy. No new model runs on signaling or relay services.
+
+The Colab option is an owner-initiated file exchange after capture. Studio packages the original bytes with per-block digests, or builds a local audio ZIP. The notebook can extract speech, run Faster Whisper with word times and optionally copy H.264 video or use NVENC. A matching JSON result becomes a local transcript project. An MP4 is a separate compatibility download. Studio never opens a public GPU endpoint. Camera capture, preview, browser media encoding, WebRTC and the server's live distribution continue independently if Colab is unavailable.
