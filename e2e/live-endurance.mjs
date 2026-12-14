@@ -50,7 +50,7 @@ async function backupFile() {
 }
 
 test('live program reaches a local receiver and the server records it without guest composition', {
-  timeout: (seconds + 235) * 1000,
+  timeout: (seconds + 505) * 1000,
 }, async () => {
   assert.ok(ffmpeg, 'Set FFMPEG_PATH for the local RTMP receiver');
   assert.notEqual(process.env.E2E_REUSE_SERVER, '1');
@@ -156,8 +156,8 @@ test('live program reaches a local receiver and the server records it without gu
     if (await end.isVisible()) await end.click();
     await go.waitFor();
     await eventually(() => receiver.exitCode !== null, { timeout: 45_000, message: 'Receiver did not finish' });
-    await host.getByRole('button', { name: 'Download Backup' }).waitFor({ timeout: 45_000 });
-    assert.equal(await host.getByText(/partial server backup|backup stopped early/i).count(), 0, 'Studio flagged missing media');
+    await host.getByRole('button', { name: 'Download Backup' }).waitFor({ timeout: 315_000 });
+    assert.equal(await host.getByText(/server backup (stopped|fell behind)/i).count(), 0, 'Studio flagged missing media');
     result.receivedSeconds = received;
     assert.equal(file, await backupFile());
     await eventually(async () => {
@@ -169,6 +169,9 @@ test('live program reaches a local receiver and the server records it without gu
     result.metrics = await probeRecording(file, {
       minimumSeconds: seconds, expectedVideoSize: { width: 1920, height: 1080 }, maxEndpointOffsetMs: 40,
     }).catch(error => { result.metrics = error.packetMetrics; throw error; });
+    const backupEnd = Math.max(...result.metrics.timelines.map(t => t.endSeconds));
+    result.backupTailDifference = backupEnd - result.receivedSeconds;
+    assert.ok(result.backupTailDifference >= -1, 'The backup lost the end of the broadcast');
     assert.equal(result.metrics.timelines.find(t => t.kind === 'video').codec, 'h264');
     assert.equal(result.metrics.timelines.find(t => t.kind === 'audio').codec, 'aac');
     assert.ok(result.hostDraws > result.wallSeconds * 20, 'The broadcast must retain its full-rate draw loop');

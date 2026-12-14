@@ -254,6 +254,7 @@ import { getRecordingFileExtension } from '../utils/recordingMimeTypes.ts';
 import { syncRecordingCatalogEntry } from '../utils/recordingCatalog.ts';
 import {
   downloadRtmpBackupRecording,
+  liveBackupWarning,
   pollRtmpBackupRecording,
   requestRtmpBackupDownloadLink,
 } from '../utils/rtmpBackupRecording.ts';
@@ -659,7 +660,8 @@ function formatFileSize(bytes: number | undefined): string {
 function getLiveBackupNoticeText(backup: RtmpRelayBackupRecordingPayload | null): string {
   if (!backup) return '';
   if (backup.status === 'disabled') return 'Server backup recording is disabled on this media server.';
-  if (backup.status === 'recording') return 'Server backup recording is active.';
+  const warning = liveBackupWarning(backup);
+  if (backup.status === 'recording') return warning || 'Server backup recording is active.';
   if (backup.status === 'finalizing') return 'Server backup recording is finalizing.';
   if (backup.status === 'ready') {
     const size = formatFileSize(backup.sizeBytes);
@@ -670,6 +672,7 @@ function getLiveBackupNoticeText(backup: RtmpRelayBackupRecordingPayload | null)
         : backup.storageStatus === 'failed'
           ? ' The cloud copy failed, so download it before the server restarts.'
           : '';
+    if (warning) return `${warning}${storage}`;
     return `Server backup recording is ready${size ? ` (${size})` : ''}.${storage}`;
   }
   return backup.error ? `Server backup recording failed: ${backup.error}` : 'Server backup recording failed.';
@@ -2298,8 +2301,16 @@ export function StudioRoom() {
   const relayActiveRef = useRef(false);
   relayActiveRef.current = relayStats.status === 'connecting' || relayStats.status === 'live';
 
+  const lastBackupWarning = useRef('');
   useEffect(() => {
-    if (relayBackupRecording) setLiveBackupRecording(relayBackupRecording);
+    if (!relayBackupRecording) return;
+    setLiveBackupRecording(relayBackupRecording);
+    const warning = liveBackupWarning(relayBackupRecording);
+    if (!warning) return;
+    const key = `${relayBackupRecording.backupId}/${relayBackupRecording.partialReason}`;
+    if (lastBackupWarning.current === key) return;
+    lastBackupWarning.current = key;
+    addToastRef.current(warning, 'warning');
   }, [relayBackupRecording]);
 
   // The host shares branding; the logo and a custom background picture are
@@ -5185,7 +5196,7 @@ export function StudioRoom() {
 
   // The relay socket closes when the stream stops, so the cloud copy's
   // progress is followed by polling (a long backup can take minutes).
-  const followLiveBackupStorage = useCallback(async (backupId: string) => {
+  const followLiveBackupStorage = useCallback(async (backupId: string, waitForFile = false) => {
     if (!roomId) return;
     const deadline = Date.now() + 20 * 60_000;
     while (Date.now() < deadline) {
@@ -5195,13 +5206,14 @@ export function StudioRoom() {
         const latest = await pollRtmpBackupRecording({
           token,
           roomId,
-          waitForStorage: true,
+          waitForStorage: !waitForFile,
           intervalMs: 5_000,
           timeoutMs: 4 * 60_000,
         });
         if (!latest || latest.backupId !== backupId) return;
         setLiveBackupRecording((current) => (current?.backupId === backupId ? latest : current));
-        if (latest.storageStatus !== 'uploading') return;
+        waitForFile = latest.status === 'finalizing' || latest.status === 'recording';
+        if (!waitForFile && latest.storageStatus !== 'uploading') return;
       } catch {
         return;
       }
@@ -5227,8 +5239,9 @@ export function StudioRoom() {
       const backup = await pollRtmpBackupRecording({ token, roomId });
       if (backup) {
         setLiveBackupRecording(backup);
-        if (backup.status === 'ready' && backup.storageStatus === 'uploading') {
-          void followLiveBackupStorage(backup.backupId);
+        const pending = backup.status === 'finalizing' || backup.status === 'recording';
+        if (pending || (backup.status === 'ready' && backup.storageStatus === 'uploading')) {
+          void followLiveBackupStorage(backup.backupId, pending);
         }
       } else {
         setLiveBackupRecording({

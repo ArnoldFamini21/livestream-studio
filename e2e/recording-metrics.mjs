@@ -110,9 +110,11 @@ export function inspectPacketTimeline(probe, { maxGapSeconds = 1, maxDriftMs = 4
 }
 
 export async function probeRecording(file, options = {}) {
+  // Compact output keeps three hours of packet metadata below the buffer
+  // ceiling. Every packet and explicit skip/discard marker is still read.
   const { stdout } = await execFileAsync(process.env.FFPROBE_PATH || "ffprobe", [
     "-v", "error", "-show_packets", "-show_streams", "-show_entries",
-    "packet=stream_index,pts_time,duration_time:packet_side_data=side_data_type,skip_samples,discard_padding:stream=index,codec_type,codec_name,codec_tag_string,width,height,sample_rate", "-of", "json", file,
+    "packet=stream_index,pts_time,duration_time:packet_side_data=side_data_type,skip_samples,discard_padding:stream=index,codec_type,codec_name,codec_tag_string,width,height,sample_rate", "-of", "json=compact=1", file,
   ], { maxBuffer: 128 * 1024 * 1024 });
   return inspectPacketTimeline(JSON.parse(stdout), options);
 }

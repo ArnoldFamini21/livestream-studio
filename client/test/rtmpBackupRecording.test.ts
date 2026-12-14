@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { afterEach, describe, it } from 'node:test';
 import {
   downloadRtmpBackupRecording,
+  liveBackupWarning,
   pollRtmpBackupRecording,
   requestRtmpBackupDownloadLink,
 } from '../src/utils/rtmpBackupRecording.ts';
@@ -20,6 +21,17 @@ function jsonResponse(body: unknown, status = 200): Response {
 }
 
 describe('RTMP live backup recording client helpers', () => {
+  it('explains a partial backup without flagging healthy files or hiding errors', () => {
+    const backup = {
+      backupId: 'b1', roomId: 'r', fileName: 'backup.mp4', startedAt: '2026-12-14T01:00:00Z', status: 'ready',
+    } as const;
+    assert.equal(liveBackupWarning(backup), null);
+    assert.match(liveBackupWarning({ ...backup, partialReason: 'size-limit' })!, /size limit/);
+    assert.match(liveBackupWarning({ ...backup, partialReason: 'ended-early' })!, /stopped early/);
+    assert.match(liveBackupWarning({ ...backup, status: 'recording', partialReason: 'gap' })!, /missing/);
+    assert.equal(liveBackupWarning({ ...backup, status: 'error', partialReason: 'gap' }), null);
+  });
+
   it('polls latest backup recording until it is ready', async () => {
     const calls: string[] = [];
     let attempt = 0;
