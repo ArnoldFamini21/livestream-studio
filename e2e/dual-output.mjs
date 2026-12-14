@@ -1,8 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
-import { createWriteStream } from 'node:fs';
+import { env, freePort, launchIn, stopProcess } from './loopback-process.mjs';
 import { mkdir, readFile, stat } from 'node:fs/promises';
-import net from 'node:net';
 import path from 'node:path';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
@@ -16,35 +15,7 @@ const ffmpeg = process.env.FFMPEG_PATH || ffmpegStatic;
 const run = promisify(execFile);
 const withClips = process.env.E2E_AUTOMATED_CLIPS === '1';
 const secret = 'local-dual-output-e2e-token-secret-not-production';
-const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => /^(PATH|TMPDIR|TMP|TEMP|XDG_.*|SYSTEMROOT)$/.test(key)));
-
-function freePort() {
-  const server = net.createServer();
-  return new Promise((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      const { port } = server.address();
-      server.close(() => resolve(port));
-    });
-  });
-}
-
-function startProcess(command, args, logFile, environment = env) {
-  const log = createWriteStream(logFile);
-  const child = spawn(command, args, { cwd: artifactDir, env: environment, stdio: ['ignore', 'pipe', 'pipe'] });
-  child.stdout.pipe(log, { end: false });
-  child.stderr.pipe(log, { end: false });
-  child.once('close', () => log.end());
-  return child;
-}
-
-async function stopProcess(child) {
-  if (child.exitCode !== null || child.signalCode !== null) return;
-  const done = new Promise((resolve) => child.once('exit', resolve));
-  child.kill('SIGTERM');
-  const kill = setTimeout(() => child.kill('SIGKILL'), 5000);
-  try { await done; } finally { clearTimeout(kill); }
-}
+const startProcess = launchIn(artifactDir);
 
 async function readEncoding(file) {
   const child = spawn(ffmpeg, ['-hide_banner', '-i', file, '-map', '0:v:0', '-map', '0:a:0', '-t', '0.5', '-f', 'null', '-'], { env });

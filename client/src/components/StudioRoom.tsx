@@ -15,7 +15,7 @@ import { useStudioBrandingShare } from '../hooks/useStudioBrandingShare.ts';
 import { assertMediaLibraryCapacity, getMediaBatchFailureMessage, getMediaFilePreparationError, getPersistableMediaAssets, normalizeMediaAssetUrl, probeMediaAsset } from '../utils/mediaPreparation.ts';
 import { deleteStoredMediaAsset, isStorableUploadedMediaAsset, loadStoredMediaAssets, mergeRestoredMediaAssets, saveStoredMediaAsset } from '../utils/mediaAssetStore.ts';
 import { getAutoGridColumnCount, getPresentingView, getPresentingViewLayout, isPresentingViewDisabled, isStudioLayoutDisabled, normalizeMediaShareLayout, getPresentingViewLabel, PRESENTING_VIEWS, STUDIO_LAYOUT_LABELS, STUDIO_LAYOUT_PRESET_ORDER, type PresentingView } from '../utils/layoutPresets.ts';
-import { shouldRunCompositor } from '../utils/compositorDemand.ts';
+import { programDrawRate } from '../utils/compositorDemand.ts';
 import '../styles/studio-chrome.css';
 import '../styles/transcript-cleanup.css';
 import { lazy, Suspense, useEffect, useRef, useState, useCallback, useLayoutEffect, useMemo, useSyncExternalStore } from 'react';
@@ -2120,35 +2120,7 @@ export function StudioRoom() {
     chatOverlay: compositorChatOverlay,
     widgetCaptureSources: widgetTabCapture.sourcesRef,
   };
-  const { compositeStreamRef, compositeCanvasRef, waitForProgramFrames } = useCompositor({
-    ...composition,
-    containerRef: stageRef,
-    isActive: programRecordingPreparing || shouldRunCompositor({ live: isLive || testStreamOnAir, mixRecording: isRecording && !programRecordingFinalizing, localRecording: isLocalRecording && !localRecordingFinalizing, programReturn: programReturnDemand.video }),
-    orientation: broadcastOrientation,
-  });
-
-  // The program return (640x360, 15 fps, ~500 kbps) to backstage guests, and
-  // to on-stage guests while a clip or document is on the program.
-  const programReturnSource = useProgramReturnFeed({
-    enabled: programReturnDemand.video,
-    audioWanted: programReturnDemand.audio,
-    compositeCanvasRef,
-    acquireAudio: programReturnAudioMix.acquire,
-  });
-  const programReturnRoutingRef = useRef({ participants, stageNeedsVideo: stageMirrorNeedsVideo });
-  programReturnRoutingRef.current = { participants, stageNeedsVideo: stageMirrorNeedsVideo };
-  useEffect(() => {
-    setProgramReturnRouting((participantId) => getProgramReturnRoute(
-      programReturnRoutingRef.current.participants.get(participantId),
-      { stageNeedsVideo: programReturnRoutingRef.current.stageNeedsVideo },
-    ));
-    void setProgramReturnSource(programReturnSource);
-  }, [participants, programReturnSource, setProgramReturnRouting, setProgramReturnSource, stageMirrorNeedsVideo]);
-  // Guests: the program return the stage owner sends us, if any.
-  const programReturnStream = useMemo(
-    () => pickProgramReturnStream(remoteProgramReturnStreams, stageOwnerId),
-    [remoteProgramReturnStreams, stageOwnerId]
-  );
+  const compositeStreamRef = useRef<MediaStream | null>(null);
 
   const handleLogoPointerDown = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
     if (!canUseOperatorControls || !stageRef.current) return;
@@ -2261,6 +2233,47 @@ export function StudioRoom() {
     checkProgramAudio: soundGuard.checkProgramAudio,
     onMediaStall: soundGuard.onMediaStall,
   });
+  // isLive is shared with guests. The relay status belongs to this tab.
+  const drawRate = programDrawRate({
+    relayStatus: relayStats.status,
+    startingHere: (isStartingLive && isLive) || testStreamOnAir,
+    preparingRecording: programRecordingPreparing,
+    mixRecording: isRecording && !programRecordingFinalizing,
+    localRecording: isLocalRecording && !localRecordingFinalizing,
+    programReturn: programReturnDemand.video,
+  });
+  const { compositeCanvasRef, waitForProgramFrames } = useCompositor({
+    ...composition,
+    containerRef: stageRef,
+    outputStreamRef: compositeStreamRef,
+    isActive: drawRate > 0,
+    drawRate,
+    orientation: broadcastOrientation,
+  });
+
+  // The program return (640x360, 15 fps, ~500 kbps) to backstage guests, and
+  // to on-stage guests while a clip or document is on the program.
+  const programReturnSource = useProgramReturnFeed({
+    enabled: programReturnDemand.video,
+    audioWanted: programReturnDemand.audio,
+    compositeCanvasRef,
+    acquireAudio: programReturnAudioMix.acquire,
+  });
+  const programReturnRoutingRef = useRef({ participants, stageNeedsVideo: stageMirrorNeedsVideo });
+  programReturnRoutingRef.current = { participants, stageNeedsVideo: stageMirrorNeedsVideo };
+  useEffect(() => {
+    setProgramReturnRouting((participantId) => getProgramReturnRoute(
+      programReturnRoutingRef.current.participants.get(participantId),
+      { stageNeedsVideo: programReturnRoutingRef.current.stageNeedsVideo },
+    ));
+    void setProgramReturnSource(programReturnSource);
+  }, [participants, programReturnSource, setProgramReturnRouting, setProgramReturnSource, stageMirrorNeedsVideo]);
+  // Guests: the program return the stage owner sends us, if any.
+  const programReturnStream = useMemo(
+    () => pickProgramReturnStream(remoteProgramReturnStreams, stageOwnerId),
+    [remoteProgramReturnStreams, stageOwnerId]
+  );
+
   const stopRelay = useCallback(() => {
     stopSecondaryRelay();
     stopPrimaryRelay();

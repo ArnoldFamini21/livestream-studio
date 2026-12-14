@@ -1,3 +1,4 @@
+import { cameraLoad, cameraSendCap, type CameraLoad } from '../utils/cameraPreviewPacing.ts';
 import { PeerNegotiation } from '../utils/peerNegotiation.ts';
 import { useRef, useCallback, useState, useEffect } from 'react';
 import type { SignalMessage, PeerConnectionRef } from '@studio/shared';
@@ -56,6 +57,7 @@ function viewOf(peer: PeerState): LocalConnectionView {
 }
 
 interface PeerState {
+  cameraLoad?: CameraLoad;
   participantId: string;
   connection: RTCPeerConnection;
   stream: MediaStream | null;
@@ -283,7 +285,10 @@ export function useWebRTC({ localStream, myParticipantId, send, musicMode = fals
   }, []);
 
   /** The camera's per-peer ceiling for the current number of mesh peers. */
-  const getVideoCap = useCallback(() => getMeshVideoSendCap(peersRef.current.size), []);
+  const getVideoCap = useCallback((track: MediaStreamTrack | null) => {
+    const count = peersRef.current.size;
+    return cameraSendCap(getMeshVideoSendCap(count), cameraLoad(track), count);
+  }, []);
 
   const applyScreenSendLimits = useCallback(async (peer: PeerState) => {
     const sender = peer.screenTransceiver?.sender;
@@ -304,14 +309,14 @@ export function useWebRTC({ localStream, myParticipantId, send, musicMode = fals
   const applyPeerBandwidthMode = useCallback(async (peer: PeerState, mode: BandwidthAdaptationMode) => {
     const screenSender = peer.screenTransceiver?.sender;
     const programReturnSender = peer.programReturn.videoTransceiver?.sender;
-    const cap = getVideoCap();
     // The camera only: the screen and the program return keep their own ceilings.
     const videoSenders = peer.connection.getSenders().filter((sender) => (
       sender.track?.kind === 'video' && sender !== screenSender && sender !== programReturnSender
     ));
     await Promise.all(videoSenders.map(async (sender) => {
       try {
-        await applyBandwidthModeToVideoSender(sender, mode, cap);
+        const load = cameraLoad(sender.track);
+        if (await applyBandwidthModeToVideoSender(sender, mode, getVideoCap(sender.track))) peer.cameraLoad = load;
       } catch (err) {
         console.warn(`Failed to apply ${mode} video bandwidth mode for peer ${peer.participantId}:`, err);
       }
@@ -682,7 +687,8 @@ export function useWebRTC({ localStream, myParticipantId, send, musicMode = fals
         const nextState = updateBandwidthAdaptationState(previousState, snapshot);
         bandwidthStatesRef.current.set(participantId, nextState);
 
-        if (nextState.mode !== previousState.mode) {
+        const currentLoad = cameraLoad(peer.senders.get('video')?.track);
+        if (nextState.mode !== previousState.mode || currentLoad !== (peer.cameraLoad ?? 'normal')) {
           await applyPeerBandwidthMode(peer, nextState.mode);
         }
       } catch (err) {
@@ -813,7 +819,7 @@ export function useWebRTC({ localStream, myParticipantId, send, musicMode = fals
         try {
           await refreshSenderVideoEncodingParameters(sender, newTrack);
           const currentMode = bandwidthStatesRef.current.get(participantId)?.mode || 'full';
-          await applyBandwidthModeToVideoSender(sender, currentMode, getVideoCap());
+          await applyBandwidthModeToVideoSender(sender, currentMode, getVideoCap(sender.track));
         } catch (err) {
           console.warn('Failed to refresh video sender encoding parameters:', err);
         }
@@ -838,7 +844,7 @@ export function useWebRTC({ localStream, myParticipantId, send, musicMode = fals
         if (kind === 'video' && desired) {
           await refreshSenderVideoEncodingParameters(sender, desired);
           const currentMode = bandwidthStatesRef.current.get(peer.participantId)?.mode || 'full';
-          await applyBandwidthModeToVideoSender(sender, currentMode, getVideoCap());
+          await applyBandwidthModeToVideoSender(sender, currentMode, getVideoCap(sender.track));
         }
       } catch (err) {
         console.warn(`Failed to ${forward ? 'resume' : 'pause'} mesh ${kind} for peer ${peer.participantId}:`, err);

@@ -1,3 +1,4 @@
+import { openCameraFrameRelay } from './cameraFrameRelay.ts';
 import { registerRecordingPaintTrack } from './recordingPaintedVideoSource.ts';
 
 export interface CameraCapture {
@@ -143,12 +144,14 @@ export function openDeviceCameraBridge(device: MediaStreamTrack, onFailure: () =
   canvas.height = height;
   const context = canvas.getContext('2d', { alpha: false, desynchronized: true });
   if (!context) return null;
-  const capture = captureCameraFrames(device, canvas, context, 'shared', () => 'capture', () => {
+  const ended = () => {
     if (!capture) return;
     capture.stop();
     capture.output.dispatchEvent(new Event('ended'));
     if (device.readyState === 'live') onFailure();
-  });
+  };
+  const capture = openCameraFrameRelay(device, canvas, context, ended)
+    ?? captureCameraFrames(device, canvas, context, 'shared', () => 'capture', ended);
   if (!capture) return null;
   // Recording may begin much later; a camera that ends before its first
   // picture is still handled immediately by the failure callback above.

@@ -34,7 +34,7 @@ function provideGlobals(context: TestContext, values: Record<string, unknown>) {
   }
 }
 
-function fixture(context: TestContext, profile?: StreamingWebCodecsRecorderProfile, direct = false, stableBetweenPaints = false, programMix = false, deviceAudio = false) {
+function fixture(context: TestContext, profile?: StreamingWebCodecsRecorderProfile, direct = false, stableBetweenPaints = false, programMix = false, deviceAudio = false, nativeFrames = false) {
   let now = 1000;
   if (direct) context.mock.method(performance, 'now', () => now);
   provideGlobals(context, { BlobEvent: TestBlobEvent, ErrorEvent: TestErrorEvent });
@@ -143,7 +143,13 @@ function fixture(context: TestContext, profile?: StreamingWebCodecsRecorderProfi
     Mp4OutputFormat: FakeFormat,
   };
   const videoTrack = track('video') as unknown as ConstructorParameters<typeof StreamingWebCodecsRecorder>[1];
-  const notify = direct ? registerRecordingPaintTrack(videoTrack, canvas as unknown as HTMLCanvasElement, { stableBetweenPaints }) : null;
+  const notify = direct ? registerRecordingPaintTrack(videoTrack, canvas as unknown as HTMLCanvasElement, {
+    stableBetweenPaints,
+    copyFrame: nativeFrames ? () => {
+      assert.ok(canvas.paintId, 'camera buffer was already released');
+      return { paintId: canvas.paintId } as unknown as VideoFrame;
+    } : undefined,
+  }) : null;
   const recorder = new StreamingWebCodecsRecorder(
     {} as MediaStream,
     videoTrack,
@@ -260,6 +266,24 @@ test('direct intake cuts on pause and natural input end and preserves the real a
   run.releaseDrain();
   await run.stopped;
   assert.deepEqual(run.encoded, [{ id: 1, ptsMs: 5, durationMs: 20 }, { id: 3, ptsMs: 39, durationMs: 11 }]);
+});
+
+test('a relay disconnect under encoder pressure preserves the last active frame', async context => {
+  const run = fixture(context, 'h264-opus', true, true, false, false, true);
+  run.recorder.start();
+  await run.started;
+  run.paint(1, 1005);
+  run.paint(2, 1038);
+  run.paint(3, 1071);
+  run.at(1090);
+  run.changeCanvas(0);
+  run.ended();
+  run.releaseEncoder();
+  run.releaseDrain();
+  await run.stopped;
+  assert.deepEqual(run.encoded, [{ id: 1, ptsMs: 5, durationMs: 33 }, { id: 3, ptsMs: 71, durationMs: 19 }]);
+  assert.deepEqual(run.closed.toSorted(), [1, 2, 3]);
+  assert.equal(run.recorder.paintedVideoStats!.peakBufferedFrames, 2);
 });
 
 test('a stalled camera keeps spaced real pictures and the newest pre-cut paint within a bounded snapshot budget', async context => {
@@ -602,4 +626,42 @@ test('preparation passes the exact numeric encoder bitrates to the native suppor
   assert.equal(checkedVideo?.bitrate, 20_000_000);
   assert.equal(checkedAudio?.codec, 'mp4a.40.2');
   assert.equal(checkedAudio?.bitrate, 256_000);
+});
+
+test('a generated camera starts from real ISO dimensions before preview settings arrive', async context => {
+  let probe: VideoEncoderConfig | undefined;
+  let released = 0;
+  provideGlobals(context, {
+    MediaStreamTrackProcessor: class {},
+    VideoFrame: class { close() {} },
+    VideoEncoder: class {
+      constructor(private readonly init: VideoEncoderInit) {}
+      static async isConfigSupported(config: VideoEncoderConfig) {
+        probe = config;
+        return { supported: true, config };
+      }
+      configure() {}
+      encode() { this.init.output({ byteLength: 8 } as EncodedVideoChunk); }
+      async flush() {}
+      close() {}
+    },
+    AudioEncoder: class {
+      static async isConfigSupported(config: AudioEncoderConfig) { return { supported: true, config }; }
+    },
+  });
+  const camera = { kind: 'video', readyState: 'live', getSettings: () => ({}) } as unknown as MediaStreamTrack;
+  const stream = { getVideoTracks: () => [camera], getAudioTracks: () => [{
+    kind: 'audio', readyState: 'live', getSettings: () => ({}),
+  }] } as unknown as MediaStream;
+  const config = { profile: 'h264-opus', videoBitsPerSecond: 3_750_000, audioBitsPerSecond: 192_000 } as const;
+  assert.equal(await prepareStreamingWebCodecsRecorder(stream, config), null);
+  registerRecordingPaintTrack(camera, {} as HTMLCanvasElement, {
+    stableBetweenPaints: true,
+    copyFrame: () => ({ displayWidth: 1280, displayHeight: 720, close() { released++; } } as VideoFrame),
+  });
+  const recorder = await prepareStreamingWebCodecsRecorder(stream, config);
+  assert.equal(released, 1);
+  assert.equal(probe?.width, 1280);
+  assert.equal(probe?.height, 720);
+  assert.equal(recorder?.usesPaintedVideoFrames, true);
 });

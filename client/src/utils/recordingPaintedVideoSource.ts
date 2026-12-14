@@ -2,15 +2,20 @@ import type { VideoEncodingConfig, VideoSample } from 'mediabunny';
 
 type Paint = (paintedAtMs: number) => void;
 type Canvas = HTMLCanvasElement | OffscreenCanvas;
-type PaintTrack = { canvas: Canvas; stableBetweenPaints: boolean; listeners: Set<Paint>; lastPaintMs: number | null };
+type PaintOptions = {
+  stableBetweenPaints?: boolean;
+  /** A camera can retain a private copy in its native format. Each caller owns and closes the returned clone. */
+  copyFrame?: () => VideoFrame;
+};
+type PaintTrack = { canvas: Canvas; copyFrame?: PaintOptions['copyFrame']; stableBetweenPaints: boolean; listeners: Set<Paint>; lastPaintMs: number | null };
 const tracks = new WeakMap<MediaStreamTrack, PaintTrack>();
 
 /** Notify synchronously after a completed draw. Only fixed canvases whose
  * producer notifies every mutation can defer a snapshot between notifications. */
 export function registerRecordingPaintTrack(
-  track: MediaStreamTrack, canvas: Canvas, { stableBetweenPaints = false } = {},
+  track: MediaStreamTrack, canvas: Canvas, { stableBetweenPaints = false, copyFrame }: PaintOptions = {},
 ): (paintedAtMs?: number) => void {
-  const registered: PaintTrack = { canvas, stableBetweenPaints, listeners: new Set(), lastPaintMs: null };
+  const registered: PaintTrack = { canvas, stableBetweenPaints, copyFrame, listeners: new Set(), lastPaintMs: null };
   tracks.set(track, registered);
   return (paintedAtMs = performance.now()) => {
     registered.lastPaintMs = paintedAtMs;
@@ -102,7 +107,14 @@ export function createRecordingPaintedVideoSource(
 
   function freeze(frame: PaintFrame) {
     if (frame.sample) return frame.sample;
-    frame.sample = new library.VideoSample(track.canvas, { timestamp: frame.timestamp });
+    const owned = track.copyFrame?.();
+    try {
+      const options = { timestamp: frame.timestamp };
+      frame.sample = owned ? new library.VideoSample(owned, options) : new library.VideoSample(track.canvas, options);
+    } catch (error) {
+      owned?.close();
+      throw error;
+    }
     stats.snapshotsTaken++;
     stats.peakBufferedFrames = Math.max(stats.peakBufferedFrames, ++buffered);
     bufferedBytes += frame.bytes;
@@ -233,9 +245,10 @@ export function createRecordingPaintedVideoSource(
       while (intermediates.length && latest.timestamp - intermediates[0].timestamp > MAX_INTERMEDIATE_AGE_SECONDS) {
         supersede(intermediates.shift()!);
       }
-      // A program canvas can resize independently, so freeze its completed
-      // pixels now. A stable ISO canvas only needs a copy when retained.
-      if (!track.stableBetweenPaints || !inFlight || sampleIntermediate(latest)) freeze(latest);
+      // A camera relay can close its current VideoFrame before dispatching
+      // ended. Retain a reference now so we still have the last real image
+      // if the encoder is busy. Only a fixed canvas can defer its snapshot.
+      if (track.copyFrame || !track.stableBetweenPaints || !inFlight || sampleIntermediate(latest)) freeze(latest);
     } catch (reason) { fail(reason); }
   }
 
