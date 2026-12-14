@@ -71,6 +71,8 @@ Use Colab only as an interactive, owner-controlled environment. Keep persistent 
 | Apple M1 CPU · 300 s synthetic repeated English | Faster Whisper tiny, int8, two threads. Initialization 0.79 s, validation 0.024 s, model load 0.82 s, recognition 68.55 s, total 70.19 s. No network transfer. Real-time factor 0.234. Peak process RSS about 734 MiB. Normalized word error rate was 22 / 828 or 2.66%. Repeated speech limits generalization. |
 | Apple M1 CPU · three-hour sparse-speech MP4 | 39,438,066 bytes. 324,000 video frames. Only four short periods of synthetic speech, the rest silence. The editor measured 10,800.064 s including codec padding. Offline notebook processor took 35.64 s with silence detection and tiny int8. Speech processing accounted for 30.41 s. 144 words and 18 subtitle cues. First words began 0.34–0.38 s before the synthetic markers at 5, 3,605, 7,205 and 10,780 s. The browser round trip took 45.18 s. This verifies timestamp handling with sparse speech. It cannot predict continuous-speech speed, real multi-gigabyte transfer time or live endurance. |
 
+A separate 60-second live loopback check of the studio shared by both branches reached a local RTMP receiver. The host drew 1,833 program frames in 60.53 s, and the guest received the live notification with zero duplicate program draws. The server backup held 65.169 s of video, including connection setup, matching the receiver video duration. The maximum video packet gap was 74 ms and drift was 24.83 ms. FFmpeg also warned that some watch-page HLS packet durations were unknown. HLS viewer timing was outside this check.
+
 The two hardware checks differ in input length, package, timing boundaries and setup. The short hosted result supports trying T4 for an economical pilot. L4 remains the configurable preference requested for Studio. No relative speed, longer job cost or availability is inferred. The repeatable suite includes 5, 30 and 60 minutes. There are no completed 30 or 60 minute inference benchmarks, no authorized mixed-language reference recordings, and no human quality assessment on real sermons.
 
 ## Cost, security and limitations
@@ -88,4 +90,3 @@ Keep the opt-in camera encoder disabled until two complete consecutive 20-minute
 ## Next recommended milestone
 
 Rehearse one representative three-hour private program with the intended host hardware, server backup and a recoverable local copy. Measure frame gaps, audio alignment, upload throughput, disk space, CPU and the time to recover the last minute. Use approved synthetic media first. Include a controlled disconnect. Run a subsequent interactive GPU transcription only under an approved compute budget.
-
