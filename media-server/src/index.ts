@@ -59,6 +59,7 @@ import {
   isLiveBackupRecordingEnabled,
   parseStoredLiveBackupRecord,
   refreshLiveBackupSize,
+  markLiveBackupReady,
   storeLiveBackupRecording,
   toLiveBackupPublicStatus,
   type LiveBackupRecording,
@@ -143,6 +144,9 @@ import {
 const PORT = Number(process.env.PORT || process.env.MEDIA_SERVER_PORT || 3002);
 const MAX_WS_PAYLOAD_BYTES = 4 * 1024 * 1024;
 const SHUTDOWN_TIMEOUT_MS = 5_000;
+// The MP4 faststart pass moves the media after input ends. Multi-hour
+// backups can require minutes of disk I/O. Keep relay deadlines separate.
+const BACKUP_FINALIZE_TIMEOUT_MS = 5 * 60_000;
 const EXPORT_REQUEST_MAX_BYTES = 256 * 1024;
 const MEDIA_HEALTH_CAPABILITY_CACHE_MS = 60_000;
 const MAX_ENCODER_RESTARTS = 2;
@@ -447,7 +451,7 @@ function stopRelayProcess(session: RelaySession, relay: RelayProcess) {
 
 function stopBackupProcess(session: RelaySession) {
   const backup = session.backup;
-  if (!backup || backup.exited) return;
+  if (!backup || backup.exited || backup.recording.status !== 'recording') return;
   backup.recording.status = 'finalizing';
   backup.recording.stoppedAt = new Date().toISOString();
   sendJson(session.client, {
@@ -465,11 +469,13 @@ function stopBackupProcess(session: RelaySession) {
     if (!backup.exited) {
       backup.process.kill('SIGTERM');
     }
-  }, SHUTDOWN_TIMEOUT_MS);
+  }, BACKUP_FINALIZE_TIMEOUT_MS);
 }
 
 function stopRelays(session: RelaySession) {
   if (session.relaysStopRequested) return;
+  // The shared FLV backup must receive the encoder's final output too.
+  stopBackupProcess(session);
   session.relaysStopRequested = true;
   for (const relay of session.relays.values()) {
     stopRelayProcess(session, relay);
@@ -499,7 +505,7 @@ function stopSession(session: RelaySession, reason?: string) {
     clearTimeout(session.encoderRestartTimer);
     session.encoderRestartTimer = null;
   }
-  stopBackupProcess(session);
+  if (!session.backup?.flvFeed) stopBackupProcess(session);
   stopHlsWriter(session);
   stopSlate(session);
   if (session.watchdog) {
@@ -1081,16 +1087,17 @@ async function spawnLiveBackup(
   }
 
   try {
+    const maxBytes = getLiveBackupMaxBytes();
     const recording = await createLiveBackupRecording({
       roomId: claims.roomId,
       video: options.video,
       audio: options.audio,
-      maxBytes: getLiveBackupMaxBytes(),
+      maxBytes,
     });
     const args = createFfmpegLiveBackupArgs(recording.filePath, {
       video: options.video,
       audio: options.audio,
-      maxBytes: getLiveBackupMaxBytes(),
+      maxBytes,
       source: backupSource,
       videoMode: options.videoMode,
     });
@@ -1102,6 +1109,9 @@ async function spawnLiveBackup(
     const backpressure = {
       maxBufferedBytes: bytesForSeconds(RELAY_INPUT_BACKLOG_SECONDS * 2, options),
       onOverflow: () => {
+        if (recording.status !== 'recording' || recording.partialReason) return;
+        recording.partialReason = 'gap';
+        sendJson(session.client, { type: 'backup-recording-status', payload: toLiveBackupPublicStatus(recording) });
         console.warn(`Live backup ${recording.backupId} fell behind; skipping ahead`);
       },
     };
@@ -1155,7 +1165,7 @@ async function spawnLiveBackup(
 
       void refreshLiveBackupSize(recording).then(() => {
         if (code === 0 && !signal && (recording.sizeBytes || 0) > 0) {
-          recording.status = 'ready';
+          markLiveBackupReady(recording, maxBytes);
           const storageConfig = getRecordingObjectStorageConfig();
           if (storageConfig) {
             void storeLiveBackupRecording(recording, {
@@ -1252,7 +1262,7 @@ function createProgram(session: RelaySession): FlvProgram {
     const hls = session.hls;
     if (hls && !hls.exited) hls.feed.write(chunk);
     const backup = session.backup;
-    if (backup && !backup.exited && backup.flvFeed) backup.flvFeed.write(chunk);
+    if (backup && !backup.exited && backup.recording.status === 'recording') backup.flvFeed?.write(chunk);
     for (const relay of session.relays.values()) {
       if (relay.exited || relay.retired || !relay.flvFeed) continue;
       if (!relay.flvFeed.write(chunk) || relay.live) continue;
@@ -1602,7 +1612,7 @@ function handleBinaryChunk(ws: WebSocket, session: RelaySession, data: RawData) 
     }
   }
   const backup = session.backup;
-  if (backup && !backup.exited && backup.feed) {
+  if (backup && !backup.exited && backup.recording.status === 'recording' && backup.feed) {
     backup.feed.write(chunk, info);
   }
 }

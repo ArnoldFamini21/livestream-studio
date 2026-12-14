@@ -3,7 +3,11 @@ import { RecordingMixClock, recordingMixContext } from '../audio/recordingMixClo
 import { openRecordingAudioReader } from './recordingDeviceAudioSource.ts';
 import { RecordingMixPcm } from './recordingMixPcm.ts';
 import { RecordingMixContinuity } from './recordingMixContinuity.ts';
-import { copyRecordingAudioSuffix, preStartFrameCount } from './recordingAudioCut.ts';
+import { copyRecordingAudioRange, preStartFrameCount } from './recordingAudioCut.ts';
+
+// The input queue holds 32 typical 10ms blocks. A stopped or disconnected
+// device must still finalize if no subsequent capture ever reaches the cut.
+const STOP_DRAIN_TIMEOUT_MS = 350;
 
 type Library = Pick<typeof import('mediabunny'), 'AudioSample' | 'AudioSampleSource'>;
 
@@ -56,6 +60,7 @@ export function createRecordingMixedAudioSource(track: MediaStreamTrack, config:
     firstSourceMs: null as number | null,
     firstBlockFrames: 0,
     framesBeforeStart: 0,
+    framesDrainedAtStop: 0,
     firstKeptSourceMs: null as number | null,
     firstOutputMs: null as number | null,
     startAnchor: null as 'mix-context' | 'source-timestamp' | 'arrival' | null,
@@ -181,6 +186,11 @@ export function createRecordingMixedAudioSource(track: MediaStreamTrack, config:
     await finishInterval();
   }
 
+  async function cancelInput() {
+    stopped = true;
+    try { await reader.cancel(); } catch { /* reader already ended */ }
+  }
+
   async function read(mapFirst: (seconds: number) => number, ready: Promise<void>) {
     try {
       while (!stopped) {
@@ -193,6 +203,28 @@ export function createRecordingMixedAudioSource(track: MediaStreamTrack, config:
           let rawMs = block.timestamp / 1000;
           const arrived = performance.now();
           if (pausedAtMs !== null) continue;
+          const cut = stats.stoppedAtMs;
+          if (cut !== null) {
+            // A delivery callback can run after Stop even though the mix
+            // produced its samples before the shared picture/sound cut.
+            // Read only actual samples on the verified clock until that cut.
+            // A device clock can reset while the context is live. An old
+            // epoch or a reversed timestamp cannot prove this audio is in-take.
+            if (!Number.isFinite(rawMs) || rawMs < (stats.lastSourceMs ?? rawMs)
+              || rawMs > arrived || arrived - rawMs > STOP_DRAIN_TIMEOUT_MS) {
+              await cancelInput();
+              break;
+            }
+            const keptFrames = preStartFrameCount(block, cut);
+            if (keptFrames < block.numberOfFrames) {
+              await cancelInput();
+              if (!keptFrames) break;
+              const kept = copyRecordingAudioRange(block, 0, keptFrames);
+              block.close();
+              block = kept;
+            }
+            stats.framesDrainedAtStop += keptFrames;
+          }
           noteNativeBlock(block, arrived);
           const capture = clock.capture(arrived);
           if (offsetMs === null) {
@@ -207,7 +239,7 @@ export function createRecordingMixedAudioSource(track: MediaStreamTrack, config:
               if (omitted === block.numberOfFrames) continue;
               if (omitted > 0) {
                 rawMs += omitted * 1000 / block.sampleRate;
-                const kept = copyRecordingAudioSuffix(block, omitted);
+                const kept = copyRecordingAudioRange(block, omitted);
                 block.close();
                 block = kept;
               }
@@ -263,15 +295,19 @@ export function createRecordingMixedAudioSource(track: MediaStreamTrack, config:
       pausedAtMs = null;
       newSegment = true;
     },
-    stop() {
-      stopped = true;
-      stats.stoppedAtMs ??= performance.now();
-      return stopping ??= (async () => {
-        if (reading) {
-          try { await reader.cancel(); } catch { /* reader already ended */ }
-          await reading;
+    stop(cutMs = performance.now()) {
+      if (stopping) return stopping;
+      stats.stoppedAtMs = cutMs;
+      const drainToCut = reading && pausedAtMs === null && stats.startAnchor === 'mix-context'
+        && stats.lastSourceEndMs !== null && stats.lastSourceEndMs < cutMs
+        && cutMs - stats.lastSourceEndMs <= STOP_DRAIN_TIMEOUT_MS;
+      return stopping = (async () => {
+        if (drainToCut) {
+          const deadline = setTimeout(() => { void cancelInput(); }, STOP_DRAIN_TIMEOUT_MS);
+          try { await reading; } finally { clearTimeout(deadline); }
         } else {
-          try { await reader.cancel(); } finally { reader.releaseLock(); }
+          await cancelInput();
+          if (reading) await reading; else reader.releaseLock();
         }
       })();
     },

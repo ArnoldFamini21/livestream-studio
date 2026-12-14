@@ -2,15 +2,20 @@ import type { VideoEncodingConfig, VideoSample } from 'mediabunny';
 
 type Paint = (paintedAtMs: number) => void;
 type Canvas = HTMLCanvasElement | OffscreenCanvas;
-type PaintTrack = { canvas: Canvas; stableBetweenPaints: boolean; listeners: Set<Paint>; lastPaintMs: number | null };
+type PaintOptions = {
+  stableBetweenPaints?: boolean;
+  /** A camera can retain a private copy in its native format. Each caller owns and closes the returned clone. */
+  copyFrame?: () => VideoFrame;
+};
+type PaintTrack = { canvas: Canvas; copyFrame?: PaintOptions['copyFrame']; stableBetweenPaints: boolean; listeners: Set<Paint>; lastPaintMs: number | null };
 const tracks = new WeakMap<MediaStreamTrack, PaintTrack>();
 
 /** Notify synchronously after a completed draw. Only fixed canvases whose
  * producer notifies every mutation can defer a snapshot between notifications. */
 export function registerRecordingPaintTrack(
-  track: MediaStreamTrack, canvas: Canvas, { stableBetweenPaints = false } = {},
+  track: MediaStreamTrack, canvas: Canvas, { stableBetweenPaints = false, copyFrame }: PaintOptions = {},
 ): (paintedAtMs?: number) => void {
-  const registered: PaintTrack = { canvas, stableBetweenPaints, listeners: new Set(), lastPaintMs: null };
+  const registered: PaintTrack = { canvas, stableBetweenPaints, copyFrame, listeners: new Set(), lastPaintMs: null };
   tracks.set(track, registered);
   return (paintedAtMs = performance.now()) => {
     registered.lastPaintMs = paintedAtMs;
@@ -23,12 +28,45 @@ export function recordingPaintTrack(track: MediaStreamTrack) {
 }
 
 const MAX_FRAME_BYTES = 64 * 1024 * 1024;
+// Keep brief encoder stalls from discarding an entire interval of real paints.
+// Two extra 1080p RGBA pictures fit this limit. Larger canvases keep fewer.
+const MAX_INTERMEDIATE_BYTES = 16 * 1024 * 1024;
+const INTERMEDIATE_SPACING_SECONDS = 0.35;
+const MAX_INTERMEDIATE_AGE_SECONDS = 3 * INTERMEDIATE_SPACING_SECONDS;
+const MAX_INTERMEDIATES = 2;
 const MAX_START_IMAGE_AGE_MS = 100;
+
+/** Storage setup and encoder probing can leave the last preview paint many
+ * frames behind. Arm the ISO on a real camera draw before starting its two
+ * clocks. Do not wait for program graphics or hold up an absent camera forever.
+ * Timeout preserves the real gap and the normal recorder failure handling. */
+export function waitForCameraPaint(
+  recorder: { stream: MediaStream; usesPaintedVideoFrames?: boolean },
+  timeoutMs = 800,
+): Promise<void> | undefined {
+  if (!recorder.usesPaintedVideoFrames) return;
+  const video = recorder.stream.getVideoTracks()[0];
+  const track = video && tracks.get(video);
+  if (!track?.stableBetweenPaints || video.readyState !== 'live' || !video.enabled || video.muted) return;
+  if (track.lastPaintMs !== null && performance.now() - track.lastPaintMs <= MAX_START_IMAGE_AGE_MS) return;
+
+  return new Promise(resolve => {
+    const done = () => {
+      clearTimeout(timer);
+      track.listeners.delete(done);
+      video.removeEventListener('ended', done);
+      resolve();
+    };
+    const timer = setTimeout(done, timeoutMs);
+    video.addEventListener('ended', done, { once: true });
+    track.listeners.add(done);
+  });
+}
 
 type PaintFrame = { atMs: number; timestamp: number; bytes: number; sample?: VideoSample; cutMs?: number };
 
-/** Keep one encoder add in flight. While it is busy only the latest picture
- * stays eligible, plus a frozen boundary if the user paused and resumed. */
+/** Keep one encoder add in flight. Retain the current picture and cut, plus
+ * a bounded sample of recent real paints when the encoder stalls. */
 export function createRecordingPaintedVideoSource(
   track: PaintTrack,
   config: VideoEncodingConfig,
@@ -41,6 +79,8 @@ export function createRecordingPaintedVideoSource(
   let inFlight: Promise<void> | null = null;
   let latest: PaintFrame | undefined;
   let pauseBoundary: PaintFrame | undefined;
+  const intermediates: PaintFrame[] = [];
+  let lastSubmittedTimestamp = -Infinity;
   let buffered = 0;
   let bufferedBytes = 0;
   let failed = false;
@@ -67,7 +107,14 @@ export function createRecordingPaintedVideoSource(
 
   function freeze(frame: PaintFrame) {
     if (frame.sample) return frame.sample;
-    frame.sample = new library.VideoSample(track.canvas, { timestamp: frame.timestamp });
+    const owned = track.copyFrame?.();
+    try {
+      const options = { timestamp: frame.timestamp };
+      frame.sample = owned ? new library.VideoSample(owned, options) : new library.VideoSample(track.canvas, options);
+    } catch (error) {
+      owned?.close();
+      throw error;
+    }
     stats.snapshotsTaken++;
     stats.peakBufferedFrames = Math.max(stats.peakBufferedFrames, ++buffered);
     bufferedBytes += frame.bytes;
@@ -90,7 +137,29 @@ export function createRecordingPaintedVideoSource(
     release(frame);
   }
 
+  function sampleIntermediate(frame: PaintFrame) {
+    const mostRecent = Math.max(lastSubmittedTimestamp, intermediates.at(-1)?.timestamp ?? -Infinity,
+      pauseBoundary?.timestamp ?? -Infinity);
+    return frame.bytes <= MAX_INTERMEDIATE_BYTES &&
+      frame.timestamp - mostRecent >= INTERMEDIATE_SPACING_SECONDS;
+  }
+
+  function keepIntermediate(frame: PaintFrame, cutMs: number) {
+    if (!frame.sample || !sampleIntermediate(frame)) return false;
+    // A new size may leave less space available to the earlier snapshots.
+    let bytes = frame.bytes + intermediates.reduce((sum, value) => sum + value.bytes, 0);
+    while (intermediates.length >= MAX_INTERMEDIATES || bytes > MAX_INTERMEDIATE_BYTES) {
+      const older = intermediates.shift()!;
+      bytes -= older.bytes;
+      supersede(older);
+    }
+    frame.cutMs = cutMs;
+    intermediates.push(frame);
+    return true;
+  }
+
   function submit(frame: PaintFrame, cutMs: number) {
+    lastSubmittedTimestamp = frame.timestamp;
     const sample = freeze(frame);
     const displayMs = Math.max(0, cutMs - frame.atMs);
     sample.setDuration(displayMs / 1000);
@@ -112,7 +181,11 @@ export function createRecordingPaintedVideoSource(
     if (inFlight) return;
     try {
       if (!encoderFailed) {
-        if (pauseBoundary) {
+        const intermediate = intermediates[0];
+        if (intermediate && (!pauseBoundary || intermediate.timestamp < pauseBoundary.timestamp)) {
+          intermediates.shift();
+          submit(intermediate, intermediate.cutMs!);
+        } else if (pauseBoundary) {
           const frame = pauseBoundary;
           pauseBoundary = undefined;
           submit(frame, frame.cutMs!);
@@ -129,6 +202,7 @@ export function createRecordingPaintedVideoSource(
         return;
       }
     } catch (reason) { fail(reason); }
+    for (const frame of intermediates.splice(0)) release(frame);
     if (pauseBoundary) release(pauseBoundary);
     if (latest) release(latest);
     pauseBoundary = latest = undefined;
@@ -153,7 +227,7 @@ export function createRecordingPaintedVideoSource(
         } else if (inFlight) {
           if (!overloaded) stats.overloadEpisodes++;
           overloaded = true;
-          supersede(previous);
+          if (!keepIntermediate(previous, atMs)) supersede(previous);
         } else {
           submit(previous, atMs);
         }
@@ -166,9 +240,15 @@ export function createRecordingPaintedVideoSource(
         pausedMs = 0;
       }
       latest = { atMs, bytes, timestamp: firstTimestamp + (atMs - firstPaintMs - pausedMs) / 1000 };
-      // A program canvas can resize independently of a completed paint. Its
-      // last completed picture must survive even if that resize precedes Stop.
-      if (!track.stableBetweenPaints || !inFlight) freeze(latest);
+      // Discard obsolete queued pictures during continued congestion. This is
+      // the time of a new real paint, not wall time elapsed during a pause.
+      while (intermediates.length && latest.timestamp - intermediates[0].timestamp > MAX_INTERMEDIATE_AGE_SECONDS) {
+        supersede(intermediates.shift()!);
+      }
+      // A camera relay can close its current VideoFrame before dispatching
+      // ended. Retain a reference now so we still have the last real image
+      // if the encoder is busy. Only a fixed canvas can defer its snapshot.
+      if (track.copyFrame || !track.stableBetweenPaints || !inFlight || sampleIntermediate(latest)) freeze(latest);
     } catch (reason) { fail(reason); }
   }
 

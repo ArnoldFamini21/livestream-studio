@@ -220,3 +220,35 @@ SSD throughput or qualify the owner's actual camera and network.
 The former untracked `output/*.mjs` browser experiments used a stale absolute
 checkout path. Their reusable persistent-browser, fake-media, snapshot and OPFS
 inspection pieces now live here; `output/` is exclusively generated evidence.
+
+## Verify a live program and its server backup
+
+Build the matching shared, signaling and media services. Point the client at
+the loopback media server on port 3382. Use a unique output directory and
+ensure there is room for the backup and browser profiles.
+
+```sh
+npm run -w shared build
+npm run -w server build
+npm run -w media-server build
+VITE_API_URL=http://localhost:3001 VITE_WS_URL=ws://localhost:3001/ws \
+  VITE_MEDIA_HTTP_URL=http://localhost:3382 VITE_MEDIA_WS_URL=ws://localhost:3382/rtmp \
+  VITE_RECORDING_ENCODER=webcodecs-h264-opus npm run -w client build
+STUDIO_LIVE_SECONDS=60 node --test e2e/live-endurance.mjs
+```
+
+The test uses the real UI, a local RTMP receiver and the server's stream-copy
+MP4. It checks backstage return pacing, that the guest receives the live
+signal without drawing a second program, continued receiver progress, the
+backup download action and the file's codec, dimensions, packet gaps and
+40 ms audio/video limits. The microphone and camera inputs are synthetic. No real
+channels, external accounts, storage credentials or GPU services are used.
+
+The default is one minute. A two-hour or three-hour rehearsal uses 7200 or
+10800 seconds of real time. Get approval for the load first. A 4.5 Mbps video
+plus 160 kbps audio stream needs roughly 6.3 GB for three hours before
+container overhead. Size the test volume with headroom. The configured
+server backup cap and disk space still apply. This check runs just the host,
+one guest and one destination on one computer. It cannot qualify a different
+network, private production storage or the separate three-person recording
+tests.

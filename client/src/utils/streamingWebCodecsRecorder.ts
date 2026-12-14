@@ -43,22 +43,32 @@ export async function prepareStreamingWebCodecsRecorder(
   if (!video || !audio || extraVideo || extraAudio || video.kind !== 'video' || audio.kind !== 'audio'
     || video.readyState !== 'live' || audio.readyState !== 'live') return null;
   try {
-    const { width, height, frameRate } = video.getSettings();
+    const settings = video.getSettings();
+    let { width, height } = settings;
     // Web Audio destination tracks can omit nominal settings. The encoder
     // still uses the actual AudioData sample format when capture starts.
     const { sampleRate = 48_000, channelCount = 2 } = audio.getSettings();
-    if (!width || !height) return null;
     const profile = ENCODER_PROFILES[options.profile ?? 'vp9'];
     if (!profile) return null;
     const paint = options.profile === 'h264-opus' ? recordingPaintTrack(video) : undefined;
     if (paint) {
       // Check actual canvas read permission and browser support before the
       // caller commits to this profile. Its normal recorder can still open.
-      new VideoFrame(paint.canvas, { timestamp: 0 }).close();
+      const frame = paint.copyFrame?.() ?? new VideoFrame(paint.canvas, { timestamp: 0 });
+      try {
+        // A TrackGenerator can already be delivering frames while getSettings
+        // still lacks dimensions. Its paced preview is independent of the ISO.
+        if (paint.copyFrame) {
+          width = frame.displayWidth;
+          height = frame.displayHeight;
+        }
+      } finally { frame.close(); }
     }
+    if (!width || !height) return null;
     const library = await import('mediabunny');
     // A manually driven canvas reports zero even though it delivers real frames.
-    const probeFrameRate = options.profile === 'h264-opus' && frameRate === 0 ? undefined : frameRate;
+    const probeFrameRate = paint?.copyFrame || (options.profile === 'h264-opus' && settings.frameRate === 0)
+      ? undefined : settings.frameRate;
     const [videoSupported, audioSupported] = await Promise.all([
       library.canEncodeVideo(profile.video, {
         width, height, frameRate: probeFrameRate, bitrate: options.videoBitsPerSecond, latencyMode: 'realtime', hardwareAcceleration: profile.hardwareAcceleration,
@@ -255,7 +265,7 @@ export class StreamingWebCodecsRecorder extends EventTarget {
     const cutMs = performance.now();
     this.video?.pause(cutMs);
     const pcmAudio = this.mixedAudio ?? this.deviceAudio;
-    if (pcmAudio) void pcmAudio.stop();
+    if (pcmAudio) void pcmAudio.stop(cutMs);
     else this.audio?.pause(cutMs);
     void this.finish();
   }

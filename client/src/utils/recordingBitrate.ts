@@ -1,3 +1,5 @@
+import { sourceCameraDevice } from './deviceCameraBridge.ts';
+
 /**
  * Local recording bitrate that scales with the captured resolution and frame
  * rate, so a 4K camera is not squeezed into a 1080p budget and a 720p webcam
@@ -49,7 +51,7 @@ export function getRecordingVideoBitsPerSecond(settings: { width?: number; heigh
 export function getStreamRecordingVideoBitsPerSecond(stream: MediaStream): number {
   const track = stream.getVideoTracks().find((candidate) => candidate.readyState === 'live');
   let settings: MediaTrackSettings | undefined;
-  try { settings = track?.getSettings?.(); } catch { settings = undefined; }
+  try { settings = track && sourceCameraDevice(track).getSettings?.(); } catch { settings = undefined; }
   return getRecordingVideoBitsPerSecond(settings);
 }
 

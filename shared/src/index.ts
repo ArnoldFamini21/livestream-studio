@@ -1606,7 +1606,11 @@ export type RtmpRelayClientMessage =
 export type RtmpRelayDestinationStatus = 'connecting' | 'live' | 'error' | 'idle';
 export type RtmpRelayBackupRecordingStatus = 'recording' | 'finalizing' | 'ready' | 'error' | 'disabled';
 
+export type RtmpRelayBackupPartialReason = 'gap' | 'ended-early' | 'size-limit';
+
 export interface RtmpRelayBackupRecordingPayload {
+  /** Some playable server files do not cover the full broadcast. */
+  partialReason?: RtmpRelayBackupPartialReason;
   backupId: string;
   roomId: string;
   fileName: string;

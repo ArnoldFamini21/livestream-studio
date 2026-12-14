@@ -10,6 +10,8 @@ import {
   parseStoredLiveBackupRecord,
   storeLiveBackupRecording,
   getLiveBackupMaxBytes,
+  markLiveBackupReady,
+  toStoredLiveBackupRecord,
   isLiveBackupRecordingEnabled,
   sanitizeLiveBackupFilePart,
   toLiveBackupPublicStatus,
@@ -113,6 +115,31 @@ describe('live backup cloud storage', () => {
       sizeBytes: 9,
     };
   }
+
+  it('preserves early clean exits and skipped media across a storage restart', async () => {
+    for (const [phase, size, gap, expected] of [
+      ['recording', 129, false, 'size-limit'],
+      ['recording', 90, false, 'ended-early'],
+      ['finalizing', 90, true, 'gap'],
+      ['finalizing', 90, false, undefined],
+    ] as const) {
+      const recording = await readyRecording();
+      recording.status = phase;
+      recording.sizeBytes = size;
+      if (gap) recording.partialReason = 'gap';
+      markLiveBackupReady(recording, 128);
+      assert.equal(recording.status, 'ready');
+      assert.equal(toLiveBackupPublicStatus(recording).partialReason, expected);
+      const text = JSON.stringify(toStoredLiveBackupRecord(recording, keys.video));
+      const restored = fromStoredLiveBackupRecord(parseStoredLiveBackupRecord(text)!, '');
+      const status = toLiveBackupPublicStatus(restored);
+      assert.equal(status.partialReason, expected);
+      assert.ok(status.downloadPath);
+      assert.ok(!('filePath' in status) && !('storageKey' in status));
+      const malformed = JSON.stringify({ ...JSON.parse(text), partialReason: 'anything-else' });
+      assert.equal(parseStoredLiveBackupRecord(malformed)?.partialReason, undefined);
+    }
+  });
 
   it('uploads the MP4, saves findable records, and frees the local copy', async () => {
     const recording = await readyRecording();
