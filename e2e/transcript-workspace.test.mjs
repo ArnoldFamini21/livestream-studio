@@ -471,8 +471,11 @@ if (process.env.STUDIO_TEST_LONG === '1') test('three-hour media round trip pres
     '-vf', "drawbox=x=530:y=280:w=220:h=160:color=white:t=fill:enable='lt(t,0.2)'",
     '-an', '-c:v', 'libx264', '-threads', '1', '-preset', 'ultrafast', '-g', '30', '-bf', '0', loop]);
   await run(ffmpeg, [...setup, '-stream_loop', '1079', '-i', loop, '-i', path.join(speech, 'lesson-16k.wav'),
-    '-filter_complex', marks.map((at, i) => '[1:a]atrim=0:16,adelay=' + at * 1000 + '[s' + i + ']').join(';')
-      + ';[s0][s1][s2][s3]amix=inputs=4:normalize=0,apad=whole_dur=10800[out]',
+    // Give the mixer an explicit three-hour base. With apad alone some FFmpeg
+    // versions stop at the last voiced sample, several seconds before the video.
+    '-filter_complex', 'anullsrc=r=16000:cl=mono:d=10800[base];'
+      + marks.map((at, i) => '[1:a]atrim=0:16,adelay=' + at * 1000 + '[s' + i + ']').join(';')
+      + ';[base][s0][s1][s2][s3]amix=inputs=5:duration=first:normalize=0[out]',
     '-map', '0:v:0', '-map', '[out]', '-t', '10800', '-c:v', 'copy', '-c:a', 'aac', '-threads:a', '1',
     '-b:a', '64k', '-movflags', '+faststart', video], { timeout: 180_000 });
   const page = await ctx.newPage();
