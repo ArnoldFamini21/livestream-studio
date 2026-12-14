@@ -15,7 +15,7 @@
     "ffmpeg-static": "^5.2.0",
     "jszip": "^3.10.1",
     "werift": "^0.24.4",
-    "ws": "^8.21.3"
+    "ws": "^8.23.2"
   },
   "devDependencies": {
     "@types/node": "^20.14.2",
