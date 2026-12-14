@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import { setImmediate as tick } from 'node:timers/promises';
 import { cameraLoad, cameraSendCap, createCameraPreviewPacer } from '../src/utils/cameraPreviewPacing.ts';
-import { openDeviceCameraBridge } from '../src/utils/deviceCameraBridge.ts';
+import { openDeviceCameraBridge, sharedCameraCapture } from '../src/utils/deviceCameraBridge.ts';
 import { recordingPaintTrack } from '../src/utils/recordingPaintedVideoSource.ts';
 
 function fixture(t: TestContext) {
@@ -11,6 +11,7 @@ function fixture(t: TestContext) {
   const originals: Frame[] = [];
   const writes: Frame[] = [];
   const copies: Frame[] = [];
+  const scratch: ArrayBuffer[] = [];
   const draws: number[][] = [];
   let closures = 0;
   let failures = 0;
@@ -28,12 +29,18 @@ function fixture(t: TestContext) {
     timestamp: number;
     constructor(public source: unknown, init: { timestamp: number }) {
       this.timestamp = init.timestamp;
+      if (source instanceof ArrayBuffer) this.source = source.slice(0);
       if (source instanceof ArrayBuffer || source === canvas) copies.push(this);
     }
     close() { this.closed = true; }
     clone() { assert.ok(!this.closed); return new Frame(this, { timestamp: this.timestamp }); }
     allocationSize() { return 8; }
-    async copyTo() { await this.copyWait; return []; }
+    async copyTo(bytes: ArrayBuffer) {
+      await this.copyWait;
+      scratch.push(bytes);
+      new Uint8Array(bytes)[0] = this.timestamp;
+      return [];
+    }
   }
   class Camera extends EventTarget {
     enabled = true;
@@ -80,7 +87,7 @@ function fixture(t: TestContext) {
     controller.enqueue(source);
     return source;
   }
-  return { camera, bridge, writes, originals, copies, stamps, draws, send, canvas,
+  return { camera, bridge, writes, originals, copies, stamps, draws, send, canvas, scratch,
     hold: (pause: Promise<void>) => { writing = pause; },
     end: () => controller.close(), closures: () => closures, failures: () => failures };
 }
@@ -89,8 +96,11 @@ test('native plane copies release the device before a slow preview and publish t
   const f = fixture(t);
   let resume!: () => void;
   f.hold(new Promise<void>(ok => { resume = ok; }));
+  let ready = false;
+  void sharedCameraCapture(f.bridge.output)!.ready.then(() => { ready = true; });
   f.send(10); f.send(20); f.send(30); f.send(30); f.send(29);
   await tick();
+  assert.equal(ready, true, 'ISO recording can start before the preview accepts the first frame');
   assert.deepEqual(f.stamps, [10, 20, 30]);
   assert.deepEqual(f.draws, []);
   assert.ok(f.originals.every(frame => frame.closed));
@@ -105,6 +115,22 @@ test('native plane copies release the device before a slow preview and publish t
   assert.equal(f.camera.readyState, 'live');
   assert.equal(f.closures(), 1);
   assert.equal(f.failures(), 0);
+});
+
+test('the device scratch space is reused without changing earlier images and discarded on mute', async t => {
+  const f = fixture(t);
+  f.send(1); f.send(2); f.send(3);
+  await tick();
+  assert.equal(new Set(f.scratch).size, 1);
+  assert.deepEqual(f.copies.map(image => new Uint8Array(image.source as ArrayBuffer)[0]), [1, 2, 3]);
+  f.camera.muted = true;
+  f.camera.dispatchEvent(new Event('mute'));
+  f.camera.muted = false;
+  f.camera.dispatchEvent(new Event('unmute'));
+  f.send(5); f.send(6);
+  await tick();
+  assert.equal(new Set(f.scratch).size, 2);
+  assert.equal(f.stamps.at(-1), 6);
 });
 
 test('quick camera toggles cannot release a stale copy into a recording', async t => {

@@ -11,18 +11,25 @@ type Generator = new (options: { kind: 'video' }) => Output;
 /** Copy the visible planes, not a reference to a camera-owned pool slot.
  * A single independent image can then be shared by preview, peers and the ISO
  * encoder without converting every incoming YUV frame to RGB and back. */
-async function copyPlanes(frame: VideoFrame & { rotation?: number; flip?: boolean }, width: number, height: number) {
+async function copyPlanes(
+  frame: VideoFrame & { rotation?: number; flip?: boolean }, width: number, height: number,
+  scratch: { bytes?: ArrayBuffer },
+) {
   const { format, visibleRect, displayWidth, displayHeight, timestamp, colorSpace } = frame;
   if (!format || !visibleRect || visibleRect.width !== width || visibleRect.height !== height ||
     displayWidth !== width || displayHeight !== height || frame.rotation || frame.flip ||
     !['I420', 'NV12'].includes(format)) return null;
-  const buffer = new ArrayBuffer(frame.allocationSize());
-  const layout = await frame.copyTo(buffer);
-  const init: VideoFrameBufferInit & { transfer: ArrayBuffer[] } = {
+  // The relay reads one frame at a time. Keep one scratch area instead of
+  // transferring a new 1.3 MiB JS allocation on every 720p frame. The
+  // VideoFrame constructor copies into native storage before it returns.
+  const size = frame.allocationSize();
+  if (scratch.bytes?.byteLength !== size) scratch.bytes = new ArrayBuffer(size);
+  const bytes = scratch.bytes;
+  const layout = await frame.copyTo(bytes);
+  return new VideoFrame(bytes, {
     format, timestamp, layout, codedWidth: width, codedHeight: height,
-    colorSpace: colorSpace.toJSON(), transfer: [buffer],
-  };
-  return new VideoFrame(buffer, init);
+    colorSpace: colorSpace.toJSON(),
+  });
 }
 
 export function openCameraFrameRelay(
@@ -54,6 +61,7 @@ export function openCameraFrameRelay(
   let privacyEpoch = 0;
   let lastTimestamp = -Infinity;
   let planeCopy = true;
+  const scratch: { bytes?: ArrayBuffer } = {};
   let resolveReady!: () => void;
   let rejectReady!: (error: Error) => void;
   const ready = new Promise<void>((resolve, reject) => { resolveReady = resolve; rejectReady = reject; });
@@ -73,9 +81,7 @@ export function openCameraFrameRelay(
     writing = true;
     const sent = current;
     const clone = sent.clone();
-    void writer.write(clone).then(() => {
-      if (!stopped) resolveReady();
-    }).catch(end).finally(() => {
+    void writer.write(clone).catch(end).finally(() => {
       clone.close();
       writing = false;
       if (current !== sent) publish();
@@ -85,6 +91,9 @@ export function openCameraFrameRelay(
   function commit(frame: VideoFrame, isBlack: boolean) {
     current?.close();
     current = frame;
+    // The ISO can take a real image even if the track generator hasn't
+    // delivered that image to the preview or a network sender yet.
+    resolveReady();
     black = isBlack;
     const at = performance.now();
     notify(at);
@@ -99,6 +108,7 @@ export function openCameraFrameRelay(
   function setEnabled() {
     privacyEpoch++;
     if (stopped || !hidden() || black) return;
+    scratch.bytes = undefined;
     context.fillStyle = 'black';
     context.fillRect(0, 0, canvas.width, canvas.height);
     commit(new VideoFrame(canvas, { timestamp: Number.isFinite(lastTimestamp) ? lastTimestamp + 1 : 0 }), true);
@@ -106,6 +116,7 @@ export function openCameraFrameRelay(
   function stop() {
     if (stopped) return;
     stopped = true;
+    scratch.bytes = undefined;
     pacer.reset();
     camera.removeEventListener('ended', end);
     camera.removeEventListener('mute', setEnabled);
@@ -143,8 +154,8 @@ export function openCameraFrameRelay(
           if (epoch !== privacyEpoch) continue;
           const { width, height } = canvas;
           if (planeCopy) {
-            try { owned = await copyPlanes(frame, width, height); }
-            catch { planeCopy = false; }
+            try { owned = await copyPlanes(frame, width, height, scratch); }
+            catch { planeCopy = false; scratch.bytes = undefined; }
           }
           // A disable, stop or device change during copy invalidates the
           // pending pixels, even if the device is subsequently re-enabled.
