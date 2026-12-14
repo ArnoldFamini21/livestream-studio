@@ -124,6 +124,8 @@ function safeTokenMatch(provided: string, expected: string): boolean {
 }
 
 export interface AuthorizeAiRequestOptions {
+  /** Workspace requests need the pinned owner and allowlist or the operator token. */
+  requireExplicitEntitlement?: boolean;
   env?: NodeJS.ProcessEnv;
   resolveAccountUser?: (req: Request) => Promise<{ id: string; email: string } | null>;
 }
@@ -162,6 +164,11 @@ export async function authorizeAiRequest(
     }
   }
 
+  if (options.requireExplicitEntitlement && allowedEmails.size === 0) {
+    return { ok: false, status: 403, code: 'AI_ACCOUNT_NOT_ENTITLED',
+      error: 'An authorized Studio account is required for this feature.' };
+  }
+
   const resolveUser = options.resolveAccountUser || (async (request: Request) => {
     const session = await getAccountSessionForRequest(request);
     return session.user ? { id: session.user.id, email: session.user.email } : null;
@@ -187,6 +194,16 @@ export async function authorizeAiRequest(
     }
   }
 
+  if (options.requireExplicitEntitlement) {
+    // Registration is self-service. An email by itself cannot establish
+    // ownership of the operator's paid transcription entitlement.
+    const ownerId = env.OPENAI_TRANSCRIPT_OWNER_ID?.trim();
+    if (!ownerId || !user || user.id !== ownerId) {
+      return { ok: false, status: 403, code: 'AI_ACCOUNT_NOT_ENTITLED',
+        error: 'This account is not enabled for paid transcription.' };
+    }
+  }
+
   const ip = req.ip || req.socket?.remoteAddress || 'unknown';
   return {
     ok: true,
@@ -207,6 +224,7 @@ export function createAiRouteAccessMiddleware(
       return;
     }
 
+    res.locals.aiActorKey = auth.actorKey;
     const lease = guard.acquire(auth.actorKey);
     if (!lease.ok) {
       if (lease.retryAfterSeconds) {

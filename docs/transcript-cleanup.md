@@ -1,5 +1,7 @@
 # Transcript cleanup
 
+With the optional [transcript workspace](MEDIA_PROCESSING.md) enabled, start in **Recordings**. Correct words in **Transcript**, then switch to the existing cut editor for the controls below. Source subtitle downloads use original timestamps. Edited clips use the cut timeline.
+
 Open **Recordings** and choose **Edit transcript** on a saved take. Generate a timed transcript from the program track to edit the service mix, or choose another track. The optional filler, stutter and pause controls start off in this editor.
 
 Select a word to cut or restore it. To edit a passage, choose **Select passage**, select its first and last words, and choose **Cut passage**, **Restore passage**, or **Use as clip**. An excerpt uses the same cuts as the full take. **Preview edit** skips the cuts, using the program video when available. **Save edit** stores the transcript and edits in this browser's recording library so the next visit can reopen the project.
@@ -10,7 +12,7 @@ The current take also has a quick **Clean up** panel after **Generate Transcript
 
 ## Transcript engines
 
-**In this browser (default, free).** Whisper runs on the computer through [transformers.js](https://huggingface.co/docs/transformers.js) (Apache-2.0) in a Web Worker, on the GPU through WebGPU when the browser has it and on the CPU (WebAssembly) otherwise. Nothing is uploaded. The track is read 30 seconds at a time (mediabunny and WebCodecs, falling back to `decodeAudioData` for files under 60 MB in browsers without WebCodecs audio). Each window is resampled to 16 kHz mono and overlaps the next by 4 seconds. Word timings (`return_timestamps: 'word'`) are mapped back onto the track timeline, and each overlap word is kept once, from the window where it sits furthest from the edge. Silent windows are skipped, so Whisper does not invent text there. You can choose the model under **Speed vs accuracy**:
+**In this browser (default, no provider charge).** Whisper runs on the computer through [transformers.js](https://huggingface.co/docs/transformers.js) (Apache-2.0) in a Web Worker, on the GPU through WebGPU when the browser has it and on the CPU (WebAssembly) otherwise. Nothing is uploaded. The track is read 30 seconds at a time (mediabunny and WebCodecs, falling back to `decodeAudioData` for files under 60 MB in browsers without WebCodecs audio). Each window is resampled to 16 kHz mono and overlaps the next by 4 seconds. Word timings (`return_timestamps: 'word'`) are mapped back onto the track timeline, and each overlap word is kept once, from the window where it sits furthest from the edge. Silent windows are skipped, so Whisper does not invent text there. You can choose the model under **Speed vs accuracy**:
 
 | Choice | Model | One-time download (CPU weights) |
 |---|---|---|

@@ -20,6 +20,13 @@ export interface RecordingTranscriptProject {
   transcript: RecordingTranscriptionResult;
   edit: TranscriptEditDraft;
   mix?: RecordingTrackMixSettings;
+  /** Human corrections are indexed against the immutable recognition result. */
+  review?: {
+    corrections?: Record<number, string>;
+    speakers?: Record<number, string>;
+    checks?: Record<number, boolean>;
+  };
+  revision?: number;
 }
 
 export function createTranscriptEditDraft(automatic: boolean): TranscriptEditDraft {

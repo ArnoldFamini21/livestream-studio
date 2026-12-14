@@ -9,6 +9,7 @@ export interface TranscriptWord {
   word: string;
   start: number;
   end: number;
+  confidence?: number;
 }
 
 export type CleanupReason = 'filler' | 'repeat' | 'manual' | 'pause';

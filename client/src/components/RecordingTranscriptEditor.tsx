@@ -1,4 +1,10 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { TRANSCRIPT_WORKSPACE } from '../utils/transcriptProcessing.ts';
+import { correctedWords } from '../utils/transcriptReview.ts';
+import { TranscriptSetup } from './TranscriptSetup.tsx';
+import { TranscriptReview } from './TranscriptReview.tsx';
+import '../styles/transcript-cleanup.css';
+import '../styles/transcript-workspace.css';
 import { useTranscriptionJob } from '../hooks/useTranscriptionJob.ts';
 import type { LocalRecordingFileRecord, LocalRecordingSession, ReviewStudio } from '../hooks/useRecordingLibrary.ts';
 import type { ClipCaptionStyle } from '../utils/clipCaptions.ts';
@@ -16,6 +22,7 @@ interface RecordingTranscriptEditorProps {
   getReviewToken?: () => Promise<string>;
   loadFiles: (sessionId: string) => Promise<LocalRecordingFileRecord[]>;
   initialTranscript?: RecordingTranscriptionResult | null;
+  fromLibrary?: boolean;
   language?: string;
   captionStyle: ClipCaptionStyle;
   onDownload: (blob: Blob, fileName: string) => void;
@@ -42,6 +49,7 @@ export function RecordingTranscriptEditor({
   reviewStudio,
   loadFiles,
   initialTranscript,
+  fromLibrary,
   language,
   captionStyle,
   onDownload,
@@ -58,6 +66,8 @@ export function RecordingTranscriptEditor({
   const [finished, setFinished] = useState<FinishedEdit[]>([]);
   const [closeRequested, setCloseRequested] = useState(false);
   const job = useTranscriptionJob();
+  const [review, setReview] = useState(Boolean(fromLibrary));
+  const words = useMemo(() => project ? correctedWords(project) : [], [project]);
   const latestProject = useRef(project);
   latestProject.current = project;
   const dirty = project !== saved;
@@ -137,8 +147,9 @@ export function RecordingTranscriptEditor({
     setSaving(true);
     setError('');
     try {
-      await saveRecordingTranscriptProject(session.id, project);
-      setSaved(project);
+      const result = await saveRecordingTranscriptProject(session.id, project);
+      setSaved(result);
+      setProject(current => current === project ? result : current && { ...current, revision: result.revision });
       if (closeAfterwards && latestProject.current === project) onClose();
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'Could not save this edit.');
@@ -150,7 +161,7 @@ export function RecordingTranscriptEditor({
   return (
     <dialog
       ref={dialog}
-      className="recording-transcript-editor"
+      className={'recording-transcript-editor' + (TRANSCRIPT_WORKSPACE && project && review ? ' tx-expanded' : '')}
       aria-labelledby={titleId}
       onCancel={(event) => { event.preventDefault(); requestClose(); }}
     >
@@ -159,12 +170,26 @@ export function RecordingTranscriptEditor({
           <h2 id={titleId}>Transcript editor</h2>
           <p>{session.roomName}</p>
         </div>
+        {TRANSCRIPT_WORKSPACE && project && <div role="group" aria-label="Editing mode" className="tx-tabs">
+          <button type="button" aria-pressed={review} onClick={() => setReview(true)}>Transcript</button>
+          <button type="button" aria-pressed={!review} onClick={() => setReview(false)}>Cuts &amp; clips</button>
+        </div>}
         <button type="button" className="transcript-cleanup__button" onClick={requestClose}>Close editor</button>
       </div>
       <div className="recording-transcript-editor__body">
         {!files && <p role="status">Loading the saved recording…</p>}
         {files && !files.length && <p>No local tracks are available for this recording.</p>}
-        {source && !project && <div className="recording-transcript-editor__source">
+        {TRANSCRIPT_WORKSPACE && files && source && !project && <TranscriptSetup
+          files={files} preferredId={source.id} onDownload={onDownload}
+          onReady={result => {
+            setError('');
+            setSourceId(result.sourceId);
+            setProject(result);
+            setSaved(result);
+            setReview(true);
+          }}
+        />}
+        {!TRANSCRIPT_WORKSPACE && source && !project && <div className="recording-transcript-editor__source">
           <label htmlFor={titleId + '-source'}>Transcribe track</label>
           <select id={titleId + '-source'} disabled={Boolean(job.progress)} value={sourceId} onChange={(event) => setSourceId(event.target.value)}>
             {files?.map((file) => <option key={file.id} value={file.id}>{file.label} · {file.fileName}</option>)}
@@ -176,8 +201,11 @@ export function RecordingTranscriptEditor({
             </button>
           </div>
         </div>}
-        {project && files && source && <TranscriptCleanup
-          words={project.transcript.words ?? []}
+        {TRANSCRIPT_WORKSPACE && review && project && source && <TranscriptReview
+          project={project} source={source} onChange={setProject} onDownload={onDownload}
+        />}
+        {(!TRANSCRIPT_WORKSPACE || !review) && project && files && source && <TranscriptCleanup
+          words={words}
           durationSeconds={project.transcript.durationSeconds ?? session.durationSeconds ?? 0}
           source={source}
           baseName={session.roomName}

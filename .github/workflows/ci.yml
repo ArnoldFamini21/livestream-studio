@@ -86,6 +86,7 @@ jobs:
       PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/.cache/playwright
       E2E_ARTIFACT_DIR: ${{ github.workspace }}/output/e2e
       VITE_RECORDING_ENCODER: webcodecs-h264-opus
+      VITE_TRANSCRIPT_WORKSPACE: 'true'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -126,6 +127,7 @@ jobs:
             output/e2e/*.json
             output/e2e/*.log
             output/e2e/multitrack-mix.mp4
+            output/e2e/transcript/*.png
             output/e2e/client-errors/*.png
             output/e2e/client-errors/*.txt
             output/e2e/client-errors/*.json

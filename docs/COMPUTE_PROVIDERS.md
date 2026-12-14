@@ -1,0 +1,44 @@
+# Transcription providers
+
+The compute choice lives with the recording. Open **Recordings → Edit transcript → Process with**. **Processing options** holds the model, device preference and timeout. A new profile proposes **Google Colab → Original media**. Nothing is allocated or uploaded on selection. Choose **This device** to keep speech local. Starting a job saves the provider and selected compute settings in this browser. Consent and vocabulary are never saved as preferences.
+
+| Choice | Execution | What crosses the browser boundary | Cost |
+| --- | --- | --- | --- |
+| This device | Whisper tiny, base or small in a dedicated Transformers.js worker. Request CPU explicitly or let the worker try WebGPU and fall back to local CPU. | Model requests and normal Studio traffic. No transcription audio upload. | No additional inference subscription. Uses local power, memory, model download bandwidth and browser storage. |
+| Google Colab | Manual upload to a dedicated owner runtime. Faster Whisper on CPU int8 or NVIDIA CUDA float16. | Studio packages the original recording, or extracts an audio-only ZIP locally. You choose what to upload and bring back JSON. | May consume the owner's available Colab units. Verify the rate, entitlement and active hardware in Colab. |
+| OpenAI | Server-mediated word timing with Whisper 1 while supported. A separate GPT-Transcribe check can listen to one selected passage. | Only consented 16 kHz mono PCM and minimal processing parameters go to the account-authorized server and OpenAI. | Separately billed API usage. No automatic fallback. A paid attempt can consume credits even if the client disconnects. |
+
+## How the adapters work
+
+`client/src/utils/transcriptProviders.ts` is a fixed registry. `inspect` checks local capability or server eligibility without loading a model or sending speech. `run` receives an immutable job, the local source, a progress callback and an abort signal. It returns a timed result or a verified handoff to a manual session. Job and output checks in `transcriptRunner.ts` apply across providers. The test adapter exists only under `client/test`. There is no generic code execution endpoint.
+
+Only advertise a new provider after verifying its authorization, cost, input limits, eligible devices and failure semantics. Add an explicit capability for any future runtime leasing, billing or transfer interface. Keep platform-specific credentials outside the live room. A browser worker terminates in `finally`. A manual session has no Studio lease to cancel. [Colab setup](COLAB_SETUP.md) covers the interactive path and direct API investigation.
+
+## OpenAI setup and estimate
+
+Keep `OPENAI_TRANSCRIPT_WORKSPACE` disabled until an operator enables the new routes on a private staging API. Configure a fresh project-scoped `OPENAI_API_KEY` in the server secret manager, `OPENAI_TRANSCRIPT_WORKSPACE=true` and `OPENAI_ALLOWED_ACCOUNT_EMAILS` with only the intended Studio account. Sign into that pre-existing account in Studio. Confirm that the owner controls the account, then set `OPENAI_TRANSCRIPT_OWNER_ID` to its stable Studio UUID from the authenticated `/api/auth/session` response (`user.id`). Registration does not prove email ownership. Never copy the cookie, session token or full response into configuration. The browser never needs an OpenAI key. Existing owner fallback works only when the legacy policy permits it. An operator token is a separate server integration option and must never enter a client build. Simply allowing anonymous requests or all signed-in accounts is insufficient for these new endpoints.
+
+The timed route requires `OPENAI_TRANSCRIPTION_MODEL=whisper-1` or the equivalent default, and availability under the retirement date. Selecting another server model will disable full OpenAI timed jobs in this workspace. [OpenAI's speech guide](https://developers.openai.com/api/docs/guides/speech-to-text) describes the difference between timed output and text. [OpenAI's retirement notice](https://developers.openai.com/api/docs/deprecations/) schedules Whisper 1 shutdown on 26 February 2027. Studio stops offering this route at the start of that UTC date. Keep local and notebook alignment available. A check of up to 30 seconds uses GPT-Transcribe for a human-readable suggestion, never to invent timings or overwrite the draft. Confirm authorization for that passage separately.
+
+Estimated USD at the documented [Whisper 1](https://developers.openai.com/api/docs/models/whisper-1) and [GPT-Transcribe](https://developers.openai.com/api/docs/models/gpt-transcribe) rates reviewed on 14 December 2026, before minimums, rounding, taxes or plan-specific adjustments.
+
+| Operation | Rate per minute | Example estimate |
+| --- | ---: | ---: |
+| Timed draft | $0.006 | 5 minutes $0.03 · 30 minutes $0.18 · 60 minutes $0.36 |
+| Passage check | $0.0045 | 10 seconds $0.00075 · 30 seconds $0.00225 |
+
+The owner's stated monthly credits are a planning input. No available balance, renewal date, payment authority or entitlement is inferred. Verify usage in the [OpenAI dashboard](https://platform.openai.com/usage). **Limit per estimate** prevents starting a full timed job above the selected estimate. It is a local check on one estimate. Passage checks are approved individually. Neither reflects the provider's actual remaining balance. Rates are pinned in the server's `transcriptCompute.ts`. Recheck the official pricing and update the policy and tests before a release. A server rate change invalidates older approvals.
+
+### Optional monthly guard
+
+Set `OPENAI_TRANSCRIPT_MONTHLY_LIMIT_USD` on the API to an approved USD amount with up to two decimals. Leave it blank for no additional monthly guard, use `0` to pause the new endpoints or set a positive limit below the confirmed credits available for this work. **Processing options** shows monthly reservations when configured. This feature requires the Studio PostgreSQL connection. A malformed setting, missing database or failed ledger check blocks paid work when a limit is set. No subscription, renewal or credit amount is hardcoded.
+
+Each API instance using the same database and limit reserves estimated usage immediately before dispatch, rounded up to the next whole second per part. The calendar month starts at 00:00 UTC on the first. The guard applies to these two new transcript endpoints only. It cannot account for legacy AI calls, taxes, changes to rates, minimum billing increments or other applications. Recheck the provider dashboard. A long job can stop between parts if the allowance is consumed concurrently. Charged or ambiguous requests keep their reservation. A reservation does not prove the provider charged for it.
+
+The existing server controls `OPENAI_HOURLY_BUDGET`, `OPENAI_ACTOR_HOURLY_BUDGET` and `OPENAI_MAX_CONCURRENT` bound request counts and active requests. One long timed job uses several requests. The default limits are 60 requests globally per hour, 15 per caller per hour, three concurrent server requests and five transcription attempts per IP per minute. Multiple replicas and restarts reset or separate these in-memory limits. Configure the monthly guard with the same settings and shared database across instances for durable duplicate prevention and estimate tracking. Configure project safeguards independently. There is no automatic model replacement or purchase on exhaustion.
+
+## Model choice and limitations
+
+For an owner-controlled GPU session, try T4 and tiny on a short sample first. A T4 completed a real timed draft and accelerated H.264 export in the [recorded pilot](IMPLEMENTATION_REPORT.md). Local CPU and a cached small model are options for offline review. Browser model sizes are approximate and vary by runtime, quantization, cache and revision. Auto supports multilingual input but does not certify code-switching accuracy. Filipino maps to Tagalog (`tl`). Listen to names, Scripture references and changes in language. Confirm translations separately. Original speech is retained. The draft does not add quotations or automatically editorialize text.
+
+L4 is a configurable starting preference in the manual workflow. T4, A100 and G4 are configurable subject to actual eligibility. No comparative benchmark has established that L4 is faster or more economical for this workload. Studio cannot see the owner’s runtime assignments, balance or burn rate. [Faster Whisper](https://pypi.org/project/faster-whisper/1.2.1/) and [CTranslate2](https://pypi.org/project/ctranslate2/4.9.3/) are pinned for this notebook. [WhisperX](https://pypi.org/project/whisperx/) would add language-specific alignment and additional dependencies. [Pyannote Community-1](https://huggingface.co/pyannote/speaker-diarization-community-1) requires gated model access. Speaker names are supplied by the editor. Automatic diarization, speaker identity, and autonomous publication remain outside this slice.

@@ -61,18 +61,23 @@ export interface WhisperWordChunk {
  * Maps a window's word chunks (seconds relative to the window) onto the track
  * timeline and keeps only the words the window owns.
  */
-export function mapWindowWords(window: TranscriptionWindow, chunks: WhisperWordChunk[]): TranscriptWord[] {
+export function mapWindowWords(window: TranscriptionWindow, chunks: WhisperWordChunk[], verbatim = false): TranscriptWord[] {
   const windowLength = window.endSeconds - window.startSeconds;
   const words: TranscriptWord[] = [];
   for (const chunk of chunks) {
     if (!chunk || typeof chunk.text !== 'string') continue;
     const word = chunk.text.trim();
     if (!word) continue;
+    if (verbatim && !Number.isFinite(chunk.timestamp?.[0])) {
+      throw new Error('Whisper returned a word without a starting time. Try a different model.');
+    }
     const rawStart = Number(chunk.timestamp?.[0]);
     if (!Number.isFinite(rawStart)) continue;
     const rawEndValue = chunk.timestamp?.[1];
     const rawEnd = rawEndValue === null || rawEndValue === undefined || !Number.isFinite(Number(rawEndValue))
-      ? Math.min(windowLength, rawStart + 0.3)
+      // The legacy cut editor uses a short fallback. Store a point marker in
+      // verbatim projects so review can flag missing ends without guessing.
+      ? (verbatim ? rawStart : Math.min(windowLength, rawStart + 0.3))
       : Number(rawEndValue);
     const relStart = Math.min(Math.max(0, rawStart), windowLength);
     const relEnd = Math.min(Math.max(relStart, rawEnd), windowLength);
@@ -86,8 +91,11 @@ export function mapWindowWords(window: TranscriptionWindow, chunks: WhisperWordC
 }
 
 /** Joins per-window words in time order, dropping exact duplicates an overlap can produce. */
-export function stitchTranscriptWords(perWindow: TranscriptWord[][]): TranscriptWord[] {
+export function stitchTranscriptWords(perWindow: TranscriptWord[][], verbatim = false): TranscriptWord[] {
   const all = perWindow.flat().sort((a, b) => a.start - b.start || a.end - b.end);
+  // Midpoint ownership already limits window overlap. In a verbatim project,
+  // keep close repetitions for the editor to flag instead of silently cutting.
+  if (verbatim) return all;
   const words: TranscriptWord[] = [];
   for (const word of all) {
     const previous = words[words.length - 1];

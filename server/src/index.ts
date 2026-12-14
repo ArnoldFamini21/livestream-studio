@@ -20,6 +20,8 @@ import { configureRecordingCatalogStore, recordingRouter } from './routes/record
 import { brandKitRouter, configureBrandKitCatalogStore } from './routes/brandKits.js';
 import { configureWorkspaceStudioCatalogStore, workspaceStudioRouter } from './routes/workspaceStudios.js';
 import { configureWorkspaceTeamCatalogStore, workspaceTeamRouter } from './routes/workspaceTeam.js';
+import { createTranscriptBudget } from './services/transcriptBudget.js';
+import { createTranscriptComputeRouter } from './routes/transcriptCompute.js';
 import { transcriptionRouter } from './routes/transcriptions.js';
 import { highlightRouter } from './routes/highlights.js';
 import { episodeContentRouter } from './routes/episodeContent.js';
@@ -318,6 +320,9 @@ app.use('/api/workspace-studios', workspaceStudioRouter);
 app.use('/api/workspace-team', workspaceTeamRouter);
 
 const aiRouteAccessMiddleware = createAiRouteAccessMiddleware();
+// Read-only eligibility checks never consume the AI request budget.
+const transcriptBudget = createTranscriptBudget(process.env);
+app.use('/api/transcriptions', createTranscriptComputeRouter(transcriptionLimiter.middleware, { budget: transcriptBudget }));
 
 app.use(
   '/api/transcriptions',
@@ -680,6 +685,7 @@ function gracefulShutdown(signal: string) {
       await roomSnapshotStore?.close().catch((err) => {
         console.error('Room snapshot store close failed:', err instanceof Error ? err.message : err);
       });
+      await transcriptBudget?.close().catch(() => console.error('Transcript estimate store close failed.'));
       await accountAuthStore?.close().catch((err) => {
         console.error('Account auth store close failed:', err instanceof Error ? err.message : err);
       });

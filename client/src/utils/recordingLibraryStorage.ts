@@ -2,6 +2,8 @@ export const RECORDING_DB_NAME = 'livestream-studio-recording-library';
 export const RECORDING_SESSION_STORE = 'sessions';
 export const RECORDING_FILE_STORE = 'files';
 export const RECORDING_TRANSCRIPT_STORE = 'transcript-projects';
+// Compound keys cannot collide with existing string project IDs. Keep v2 readable by older clients.
+export const transcriptJobKey = (sessionId: string): IDBValidKey => ['transcription-job', sessionId];
 
 /** Shared schema keeps recovery ownership checks safe even before the library opens. */
 export function openRecordingDb(): Promise<IDBDatabase> {

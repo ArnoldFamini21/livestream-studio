@@ -131,6 +131,7 @@ jobs:
           npm run -w client build
         env:
           REQUESTED_RECORDING_ENCODER: ${{ vars.STUDIO_RECORDING_ENCODER }}
+          VITE_TRANSCRIPT_WORKSPACE: ${{ vars.STUDIO_TRANSCRIPT_WORKSPACE || 'false' }}
           VITE_RELEASE: ${{ github.sha }}
           VITE_GOOGLE_CLIENT_ID: ${{ vars.VITE_GOOGLE_CLIENT_ID }}
           VITE_GOOGLE_APP_ID: ${{ vars.VITE_GOOGLE_APP_ID }}

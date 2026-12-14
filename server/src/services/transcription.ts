@@ -46,6 +46,9 @@ export interface OpenAITranscriptionInput {
   fileName: string;
   language?: string;
   model?: string;
+  signal?: AbortSignal;
+  /** Avoid conditioning a source transcript on the quick-cleanup sample text. */
+  verbatim?: boolean;
   fetchImpl?: FetchLike;
 }
 
@@ -97,6 +100,24 @@ export function normalizeTranscriptWords(value: unknown): TranscriptWord[] {
     lastEnd = safeEnd;
   }
   return words;
+}
+
+// Preserve overlaps and the actual word positions for source-timed captions.
+// The original quick-cleanup endpoint keeps its backwards-compatible normalizer.
+function validateSourceWords(value: unknown, seconds: number): TranscriptWord[] {
+  if (!Array.isArray(value) || !value.length) return [];
+  if (value.length > MAX_TRANSCRIPT_WORDS) throw new Error('Too many source words');
+  let previous = 0;
+  return value.map(item => {
+    const { word, start, end } = item ?? {};
+    if (typeof word !== 'string' || !word.trim() || word.length > 256
+      || !Number.isFinite(start) || !Number.isFinite(end)
+      || start < previous || end < start || end > seconds + .001) {
+      throw new Error('Invalid source word');
+    }
+    previous = start;
+    return { word: word.trim(), start, end };
+  });
 }
 
 function getFileExtension(fileName: string): string {
@@ -158,11 +179,11 @@ export async function createOpenAITranscription(input: OpenAITranscriptionInput)
     form.append('timestamp_granularities[]', 'segment');
     // The prompt nudges toward keeping fillers; it is English-styled, so only
     // send it when the language is English or unspecified.
-    if (!input.language || input.language === 'en') form.set('prompt', FILLER_PRESERVING_PROMPT);
+    if (!input.verbatim && (!input.language || input.language === 'en')) form.set('prompt', FILLER_PRESERVING_PROMPT);
   } else {
     form.set('response_format', 'json');
   }
-  if (input.language) form.set('language', input.language);
+  if (input.language) form.set(model === 'gpt-transcribe' ? 'languages[]' : 'language', input.language);
   const bytes = new Uint8Array(input.buffer.byteLength);
   bytes.set(input.buffer);
   form.set('file', new Blob([bytes.buffer], { type: input.mimeType }), input.fileName);
@@ -173,6 +194,7 @@ export async function createOpenAITranscription(input: OpenAITranscriptionInput)
       Authorization: `Bearer ${input.apiKey}`,
     },
     body: form,
+    signal: input.signal,
   });
 
   if (!response.ok) {
@@ -186,10 +208,16 @@ export async function createOpenAITranscription(input: OpenAITranscriptionInput)
     words?: unknown;
   } | null;
   const text = typeof data?.text === 'string' ? data.text.trim() : '';
+  // A long recording can contain an entire silent part. Accept this only when
+  // the timed model explicitly returns an empty transcript and empty word list.
+  if (!text && input.verbatim && wordTimestamps && typeof data?.text === 'string'
+    && Array.isArray(data.words) && data.words.length === 0) return { text: '', words: [], model };
   if (!text) throw new Error('OpenAI transcription response did not include transcript text');
 
   const durationSeconds = Number(data?.duration);
-  const words = normalizeTranscriptWords(data?.words);
+  const words = input.verbatim && wordTimestamps
+    ? validateSourceWords(data?.words, (input.buffer.byteLength - 44) / 32_000)
+    : normalizeTranscriptWords(data?.words);
   return {
     text,
     model,
