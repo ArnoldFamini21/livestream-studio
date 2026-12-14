@@ -31,6 +31,33 @@ const MAX_INTERMEDIATE_AGE_SECONDS = 3 * INTERMEDIATE_SPACING_SECONDS;
 const MAX_INTERMEDIATES = 2;
 const MAX_START_IMAGE_AGE_MS = 100;
 
+/** Storage setup and encoder probing can leave the last preview paint many
+ * frames behind. Arm the ISO on a real camera draw before starting its two
+ * clocks. Do not wait for program graphics or hold up an absent camera forever.
+ * Timeout preserves the real gap and the normal recorder failure handling. */
+export function waitForCameraPaint(
+  recorder: { stream: MediaStream; usesPaintedVideoFrames?: boolean },
+  timeoutMs = 800,
+): Promise<void> | undefined {
+  if (!recorder.usesPaintedVideoFrames) return;
+  const video = recorder.stream.getVideoTracks()[0];
+  const track = video && tracks.get(video);
+  if (!track?.stableBetweenPaints || video.readyState !== 'live' || !video.enabled || video.muted) return;
+  if (track.lastPaintMs !== null && performance.now() - track.lastPaintMs <= MAX_START_IMAGE_AGE_MS) return;
+
+  return new Promise(resolve => {
+    const done = () => {
+      clearTimeout(timer);
+      track.listeners.delete(done);
+      video.removeEventListener('ended', done);
+      resolve();
+    };
+    const timer = setTimeout(done, timeoutMs);
+    video.addEventListener('ended', done, { once: true });
+    track.listeners.add(done);
+  });
+}
+
 type PaintFrame = { atMs: number; timestamp: number; bytes: number; sample?: VideoSample; cutMs?: number };
 
 /** Keep one encoder add in flight. Retain the current picture and cut, plus
